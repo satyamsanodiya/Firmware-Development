@@ -7,6 +7,15 @@
 
 
 #include "stm32f446x_SPI_driver.h"
+#include<stddef.h>
+
+// Declaration of helper function privately
+
+static void  spi_txe_interrupt_handle(SPI_Handle_t *pSPIHandle);
+static void  spi_rxne_interrupt_handle(SPI_Handle_t *pSPIHandle);
+static void  spi_ovr_err_interrupt_handle(SPI_Handle_t *pSPIHandle);
+
+
 
 // APIs or Functions supported by SPI_Driver
 
@@ -370,8 +379,46 @@ uint8_t  SPI_GetFlagStatus(SPI_RegDef_t *pSPIx, uint8_t flag)
  **************************************************************************/
 // IRQ Configuration and ISR Handling
 
-void SPI_IRQInterruptConfig(uint8_t IRQNumber, uint8_t EnorDi);// Interrupt Handling and config
+void SPI_IRQInterruptConfig(uint8_t IRQNumber, uint8_t EnorDi)// Interrupt Handling and config
+{
+	 //using NVIC reg we are going to enable or disable the interrupt at EXTI lines
+		if(EnorDi == ENABLE ){
 
+			if(IRQNumber < 32){
+				//Program NVIC_ISER0( 0 to 31 IRQ num)
+				*NVIC_ISER0 |= (1<< IRQNumber); // we need to dereference becuse there is no struct for NVIC
+
+			}
+			else if(IRQNumber>31 && IRQNumber<64){
+				//Program NVIC_ISER1 ( 32 to 63 IRQ num)
+				*NVIC_ISER1 |= (1<< IRQNumber%32);
+
+		    }
+			else if(IRQNumber>63 && IRQNumber<96){
+				//Program NVIC_ISER2( there are 8 ISER but in NUCLEO we have only 96 IRQ which can be
+				// cofigurable by 0-2 ISER reg)
+				*NVIC_ISER2 |= (1<< IRQNumber%64);
+		    }
+		}else{
+			if(EnorDi == DISABLE ){
+
+				if(IRQNumber < 32){
+					//Program NVIC_ICER0( 0 to 31 IRQ num)
+					*NVIC_ICER0 |= (1<< IRQNumber);
+				}
+				else if(IRQNumber>31 && IRQNumber<64){
+					//Program NVIC_ICER1 ( 32 to 63 IRQ num)
+					*NVIC_ICER0 |= (1<< IRQNumber%32);
+			    }
+				else if(IRQNumber>63 && IRQNumber<96){
+					//Program NVIC_ICER2( there are 8 ISER but in NUCLEO we have only 96 IRQ which can be
+					// cofigurable by 0-2 ISER reg)
+					*NVIC_ICER0 |= (1<< IRQNumber%32);
+
+			    }
+		      }
+		}
+}
 
 
 /**************************************************************************
@@ -388,15 +435,124 @@ void SPI_IRQInterruptConfig(uint8_t IRQNumber, uint8_t EnorDi);// Interrupt Hand
  *
  * @return      - none
  *
- * @Note        - On the STM32F446RE, four priority bits are implemented.
+ * @Note        - On the STM32F446RE,only upper four priority bits are implemented.
  *                A lower numerical priority value represents a higher
- *                interrupt urgency.
+ *                interrupt urgency.But in IP register 8 bit are available
+ *                for setting priority.
  *
  *                Priority configuration affects interrupt arbitration
  *                and preemption behavior.
  *
  **************************************************************************/
-void SPI_IRQPriorityConfig(uint8_t IRQNumber,uint8_t IRQPriority);
+void SPI_IRQPriorityConfig(uint8_t IRQNumber,uint8_t IRQPriority)
+{
+	   //1. first lets find out the ipr register
+       uint8_t iprx = IRQNumber / 4;
+       uint8_t iprx_section = IRQNumber %4 ;
+
+       uint8_t shift_amount = ( 8 * iprx_section) + ( 8 - NO_PR_BITS_IMPLEMENTED) ;
+
+       *(NVIC_PR_BASE_ADDR + (iprx)) |= ( IRQPriority << shift_amount );
+
+
+}
+
+
+/*********************************************************************
+ * @fn              - SPI_SendDataWithInterrupt
+ *
+ * @brief           - Initiates non-blocking (interrupt-driven) SPI data
+ *                    transmission by saving the TX buffer and length in the
+ *                    handle and enabling the TXEIE interrupt.
+ *
+ * @param[in]       - pSPIHandle: Pointer to the SPI handle structure
+ * @param[in]       - pTxBuffer: Pointer to the transmit data buffer
+ * @param[in]       - len: Number of bytes to transmit
+ *
+ * @return          - none
+ *
+ * @Note            - Actual byte transmission occurs inside the SPI ISR when
+ *                    the TXE flag triggers an interrupt.
+ */
+
+uint8_t SPI_SendDataWithInterrupt(SPI_Handle_t *pSPIHandle, uint8_t *pTxBuffer, uint32_t len)
+{
+	    // first check wheather SPI is busy in tx or not
+	    uint8_t state = pSPIHandle->TxState; // either 0 ( free) or 1 busy in tx
+
+	    if(state != SPI_BUSY_IN_TX )
+	    {
+		// now we can enable interrupt for tx
+		//1. first store tx data addr and its len in globle veriables
+		pSPIHandle->pTxBuffer = pTxBuffer;
+		pSPIHandle->Txlen = len;
+
+		//2. now we have to make the state Busy so that other code can'nt access
+		//   untill that transmission completed
+		pSPIHandle->TxState = SPI_BUSY_IN_TX;
+
+		//3. now enable the TXEIE interrupt control bit for TXE flag of SR
+		//   so whenever TXE flag is high will trigger the interrupt for MPU
+		pSPIHandle->pSPIx->SPI_CR2 |= (1<<SPI_CR2_TXEIE);
+
+		//4. Data Transmission will be done by ISR after TXEIT triggers
+
+
+	}
+	    // if busy
+	    return state;
+
+
+}
+
+
+
+/*********************************************************************
+ * @fn              - SPI_ReceiveDataWithInterrupt
+ *
+ * @brief           - Initiates non-blocking (interrupt-driven) SPI data
+ *                    reception by saving the RX buffer and length in the
+ *                    handle and enabling the RXNEIE interrupt.
+ *
+ * @param[in]       - pSPIHandle: Pointer to the SPI handle structure
+ * @param[in]       - pRxBuffer: Pointer to the receive data buffer
+ * @param[in]       - len: Number of bytes to receive
+ *
+ * @return          - none
+ *
+ * @Note            - Actual byte reception occurs inside the SPI ISR when
+ *                    the RXNE flag triggers an interrupt.
+ */
+
+uint8_t SPI_ReceiveDataWithInterrupt(SPI_Handle_t *pSPIHandle, uint8_t *pRxBuffer, uint32_t len)
+{
+	// first we need to check is SPI is already busy in RX or not
+	uint8_t state = pSPIHandle->RxState; // either free(0) or busy (2)
+
+	if( state != SPI_BUSY_IN_RX){
+
+		// mean spi is free
+		// now we can enable interrupt for RXNE
+		//1. first store Rx data addr and its len in globle veriables
+		pSPIHandle->pRxBuffer = pRxBuffer;
+		pSPIHandle->Rxlen = len;
+
+		//2. now we have to make the state Busy so that other code can'nt access
+		//   untill that reception completed
+		 pSPIHandle->RxState = SPI_BUSY_IN_RX;
+
+		//3. now enable the RXNEIE interrupt control bit for RXNE flag of SR
+		//   so whenever RXNE flag is high will trigger the interrupt for MPU
+		pSPIHandle->pSPIx->SPI_CR2 |= (1<<SPI_CR2_RXNEIE);
+
+		//4. Data Reception will be done by ISR after RXNEIT triggers
+
+	}
+	    // if busy
+	    return state;
+
+
+}
 
 
 /**************************************************************************
@@ -423,7 +579,40 @@ void SPI_IRQPriorityConfig(uint8_t IRQNumber,uint8_t IRQPriority);
  *                3. Overrun (OVR) error.
  *
  **************************************************************************/
-void SPI_IRQHandling(SPI_Handle_t *pSPIHandle);
+void SPI_IRQHandling(SPI_Handle_t *pSPIHandle)
+{
+	// First check which event has occured
+
+	//1. check for TXE
+	uint8_t temp1 = pSPIHandle->pSPIx->SPI_SR & (1<< SPI_SR_TXE);
+	uint8_t temp2 = pSPIHandle->pSPIx->SPI_CR2 & (1<< SPI_CR2_TXEIE);
+
+	if( temp1 && temp2){
+
+		spi_txe_interrupt_handle(pSPIHandle);
+	}
+
+	//2. check for RXNE
+	temp1 = pSPIHandle->pSPIx->SPI_SR & (1<< SPI_SR_RXNE);
+	temp2 = pSPIHandle->pSPIx->SPI_CR2 & (1<< SPI_CR2_RXNEIE);
+
+	if( temp1 && temp2){
+
+		spi_rxne_interrupt_handle(pSPIHandle);
+	}
+
+	//3. check for OVR
+	temp1 = pSPIHandle->pSPIx->SPI_SR & (1<< SPI_SR_OVR);
+    temp2 = pSPIHandle->pSPIx->SPI_CR2 & (1<< SPI_CR2_ERRIE);
+
+	if( temp1 && temp2){
+
+		spi_ovr_err_interrupt_handle(pSPIHandle);
+	}
+}
+
+
+
 
 // to enable and disable SPI peripheral
 /*********************************************************************
@@ -445,6 +634,8 @@ void SPI_IRQHandling(SPI_Handle_t *pSPIHandle);
  *                      (SPE = 0) before calling this function with ENABLE.
  *
  *********************************************************************/
+
+
 void SPI_PeripheralControl(SPI_RegDef_t *pSPIx, uint8_t EnorDi)
 {
     if(EnorDi == ENABLE)
@@ -526,5 +717,138 @@ void SPI_SSOEConfig(SPI_RegDef_t *pSPIx, uint8_t EnorDi)
 		    {
 		        pSPIx->SPI_CR2 &= ~(1 << SPI_CR2_SSOE);   // Clear SSi
 		    }
+
+}
+
+// implemetattion of helper functions
+
+static void  spi_txe_interrupt_handle(SPI_Handle_t *pSPIHandle){
+
+	       // select DFF
+			if(pSPIHandle->pSPIx->SPI_CR1 & (1 << SPI_CR1_DFF))
+			{
+				// Data frame format is 16bit
+				// Now write data on SPI_DR
+				pSPIHandle->pSPIx->SPI_DR = *((uint16_t *)pSPIHandle->pTxBuffer);
+				pSPIHandle->pTxBuffer += 2; // never use casting for 2++ becuse precedence rule
+				pSPIHandle->Txlen -= 2;
+
+			}else
+			{
+				// DFF is 8bit
+				pSPIHandle->pSPIx->SPI_DR = *(pSPIHandle->pTxBuffer);
+				pSPIHandle->pTxBuffer++; // never use casting for 2++ becuse precedence rule
+				pSPIHandle->Txlen--;
+			}
+
+			// when Tx is over and Txlen == 0, free the SPI peri
+			if(pSPIHandle->Txlen == 0){
+
+				//first Clear the TXEIE using CR2 so that TXE flag cann't
+				// trigger more interrrupt and inform the application that tx is done
+
+				SPI_Close_Transmission(pSPIHandle);
+
+				// now to inform App
+				SPI_ApplicationEventCallback(pSPIHandle,SPI_EVENT_TX_CMPLT);
+
+			}
+}
+
+
+static void  spi_rxne_interrupt_handle(SPI_Handle_t *pSPIHandle)
+{
+	// Now check DFF
+	if(pSPIHandle->pSPIx->SPI_CR1 & (1 << SPI_CR1_DFF))
+	{
+		// 16bit DFF
+		// read 16 bit from SPI_DR
+		*((uint16_t *)pSPIHandle->pRxBuffer) = pSPIHandle->pSPIx->SPI_DR;
+		pSPIHandle->pRxBuffer += 2;
+		pSPIHandle->Rxlen -= 2;
+
+	}else
+	{
+		// 8bit DFF
+		// read 8bit from SPI_DR
+		*(pSPIHandle->pRxBuffer) = pSPIHandle->pSPIx->SPI_DR;
+		pSPIHandle->pRxBuffer++;
+		pSPIHandle->Rxlen--;
+
+	}
+	// when Rx is over and Rxlen == 0, free the SPI peri
+	if(pSPIHandle->Txlen == 0){
+
+		//first Clear the RXNEIE using CR2 so that RXNE flag cann't
+		// trigger more interrrupt and inform the application that Rx is done
+
+		SPI_Close_Reception(pSPIHandle);
+
+		// now to inform Application that Rx has done
+		SPI_ApplicationEventCallback(pSPIHandle,SPI_EVENT_RX_CMPLT);
+
+
+
+	}
+}
+
+
+static void  spi_ovr_err_interrupt_handle(SPI_Handle_t *pSPIHandle)
+{
+
+	//clear ovr flag
+	//inform the application
+	uint8_t temp;
+	if( pSPIHandle->TxState != SPI_BUSY_IN_TX){
+
+		temp = pSPIHandle->pSPIx->SPI_DR;
+		temp = pSPIHandle->pSPIx->SPI_SR;
+
+	}
+	(void)temp; // because we are not using it anywhere
+
+	// now to inform Application that Rx has done
+	SPI_ApplicationEventCallback(pSPIHandle,SPI_EVENT_OVR_ERR);
+
+
+}
+
+
+void SPI_Close_Transmission(SPI_Handle_t *pSPIHandle)
+{
+
+	pSPIHandle->pSPIx->SPI_CR2 &= ~(1<< SPI_CR2_TXEIE);
+
+	//clean Tx buffer and len
+	pSPIHandle->Txlen = 0;
+	pSPIHandle->pTxBuffer = NULL;
+	pSPIHandle->TxState = SPI_IS_READY;
+
+}
+
+void SPI_Close_Reception(SPI_Handle_t *pSPIHandle)
+{
+
+	pSPIHandle->pSPIx->SPI_CR2 &= ~(1<< SPI_CR2_RXNEIE);
+
+	//clean Rx buffer and len
+	pSPIHandle->Rxlen = 0;
+	pSPIHandle->pRxBuffer = NULL;
+	pSPIHandle->RxState = SPI_IS_READY;
+
+}
+
+void SPI_Clear_OVRFlag(SPI_RegDef_t *pSPIx)
+{
+	uint8_t temp;
+	temp = pSPIx->SPI_DR;
+	temp = pSPIx->SPI_SR;
+    (void)temp;
+}
+
+// weakly implementation of app event callback
+__attribute__((weak)) void SPI_ApplicationEventCallback(SPI_Handle_t *pSPIHandle,uint8_t AppEvent){
+
+	//This is a weak implementation . the user application may override this function.
 
 }
