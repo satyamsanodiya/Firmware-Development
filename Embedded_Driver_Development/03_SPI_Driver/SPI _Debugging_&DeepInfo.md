@@ -4,19 +4,24 @@
 
 This document covers advanced concepts encountered during SPI driver development using the STM32F446RE (ARM Cortex-M4).
 
-The objective is to understand not only how SPI works, but also how the processor handles interrupts, how non-blocking driver APIs are developed, how communication errors are detected, and how to debug real hardware-level issues.
+The objective is to understand how the SPI peripheral operates internally, how the processor handles interrupts, how non-blocking APIs are developed, how communication errors are detected, and how to debug real hardware-level issues.
 
 ### Topics Covered
 
 1. SPI Status Register (SR) Flags
 2. Processor Architecture and Exception Handling
 3. FPU and Software Floating-Point Operations
-4. Semihosting and SWV/ITM Debugging
+4. Embedded Debugging Techniques
+   - Semihosting
+   - SWV/ITM
+   - UART Debugging
+   - SEGGER RTT
+   - ETM Trace
 5. Blocking vs Non-Blocking APIs
 6. SPI Interrupt Architecture
 7. SPI Interrupt-Based Send and Receive APIs
 8. SPI Overrun Error (OVR)
-9. Practical Exercise: Arduino-to-STM32 SPI Communication
+9. Practical Exercise: STM32 Master – Arduino Slave
 10. Debugging Experience: MODF Error and Logic Analyzer
 11. Interview Preparation Questions
 
@@ -46,10 +51,8 @@ These flags help the processor determine whether data is available, whether tran
 
 TXE indicates whether the SPI transmit buffer can accept new data.
 
-- TXE = 1: Transmit buffer is empty and new data can be written.
-- TXE = 0: Transmit buffer is not ready for new data.
-
-Example:
+- TXE = 1: Transmit buffer is ready for new data.
+- TXE = 0: Transmit buffer is not ready.
 
 ```c
 while (!(SPI2->SR & (1 << SPI_SR_TXE)));
@@ -68,12 +71,10 @@ RXNE indicates whether received data is available in the SPI data register.
 - RXNE = 1: Received data is available.
 - RXNE = 0: No unread received data is available.
 
-Example:
-
 ```c
 while (!(SPI2->SR & (1 << SPI_SR_RXNE)));
 
-uint8_t received_data = SPI2->DR;
+uint8_t received_data = (uint8_t)SPI2->DR;
 ```
 
 Reading the data register consumes the received data and clears RXNE under normal operation.
@@ -85,23 +86,20 @@ BSY indicates whether the SPI peripheral is currently performing a communication
 - BSY = 1: SPI is busy.
 - BSY = 0: SPI is not busy.
 
-Example:
-
 ```c
 while (SPI2->SR & (1 << SPI_SR_BSY));
 ```
 
 This is useful when checking whether the final transmission has completed.
 
-**Interview point:** TXE and BSY are different.
+**Interview point:**
 
-TXE = The transmit buffer can accept another byte.
-
-BSY = The SPI peripheral is still performing a communication operation.
+- TXE: Transmit buffer availability.
+- BSY: SPI peripheral communication activity.
 
 ### 1.4 MODF – Mode Fault
 
-MODF indicates a mode fault condition.
+MODF indicates that the SPI peripheral has detected a mode fault.
 
 It is particularly important when SPI operates in master mode with hardware NSS management.
 
@@ -110,15 +108,20 @@ In a typical hardware-NSS master configuration, if the NSS input becomes LOW une
 When MODF occurs:
 
 - MODF flag is set.
-- SPI master mode is cleared by hardware.
-- The SPE bit is cleared by hardware.
-- The peripheral can stop operating as the intended master.
+- MSTR is cleared by hardware.
+- SPE is cleared by hardware.
+- Master operation is disrupted.
 
 This can make it appear that the STM32 has unexpectedly switched to slave mode.
 
-**Important:** MODF does not mean that the SPI peripheral has intentionally reconfigured itself as a slave. It means that the master configuration was disrupted by a mode fault.
+**Important:** MODF does not mean that the processor intentionally reconfigured SPI as a slave. It means that the master configuration was disrupted by a mode-fault condition.
 
-To clear MODF, the STM32 reference manual specifies reading SPI_SR followed by writing SPI_CR1.
+The STM32F446 reference manual specifies the clearing sequence:
+
+1. Read SPI_SR.
+2. Write SPI_CR1.
+
+The NSS configuration must then be checked before resuming communication.
 
 ### 1.5 OVR – Overrun Error
 
@@ -130,18 +133,13 @@ For example:
 2. RXNE becomes 1.
 3. The processor does not read the data register.
 4. Another byte B arrives.
-5. The previous unread data is overwritten or lost.
-6. OVR becomes 1.
+5. OVR becomes 1.
 
 This is particularly important in full-duplex SPI because every transmitted byte also generates a received byte.
-
-We'll discuss this in detail later.
 
 ---
 
 # 2. Processor Architecture and Exception Handling
-
-Before developing interrupt-based drivers, it is important to understand how the processor handles interrupts.
 
 The STM32F446RE uses an ARM Cortex-M4 processor.
 
@@ -166,24 +164,21 @@ Examples include:
 
 Exceptions can originate internally from the processor or externally from peripherals.
 
-For example:
-
 ```text
-SPI Peripheral
-      |
-      | Interrupt Request
-      v
-     NVIC
-      |
-      | Interrupt Accepted
-      v
- Cortex-M4 Processor
-      |
-      v
- SPI Interrupt Handler
-      |
-      v
- Resume Previous Execution
+       SPI Peripheral
+              |
+              | Interrupt Request
+              v
+             NVIC
+              |
+              v
+      Cortex-M4 Processor
+              |
+              v
+       SPI Interrupt Handler
+              |
+              v
+       Resume Previous Execution
 ```
 
 ### 2.2 Exception Vector Table
@@ -199,7 +194,7 @@ The vector table contains:
 - Other system exception handlers
 - External interrupt handlers
 
-For example:
+Example:
 
 ```c
 void SPI2_IRQHandler(void)
@@ -208,7 +203,7 @@ void SPI2_IRQHandler(void)
 }
 ```
 
-The interrupt handler must have the correct name corresponding to the interrupt vector defined by the STM32 startup file.
+The handler name must match the interrupt vector defined in the STM32 startup file.
 
 ### 2.3 What Happens During an Interrupt?
 
@@ -232,8 +227,6 @@ The automatically stacked Cortex-M exception frame normally contains:
 - LR
 - PC
 - xPSR
-
-This mechanism is known as hardware exception entry and return.
 
 ### 2.4 Interrupt Priority and Nesting
 
@@ -263,8 +256,6 @@ Main Application
  Main Application Resumes
 ```
 
-This is called nested interrupt handling.
-
 **Interview point:** Lower numerical priority values represent higher urgency in the Cortex-M NVIC.
 
 ---
@@ -279,7 +270,7 @@ The F indicates that the processor includes a hardware Floating-Point Unit (FPU)
 
 An FPU is a hardware unit designed to perform floating-point mathematical operations.
 
-Examples:
+Example:
 
 ```c
 float a = 10.5f;
@@ -287,8 +278,6 @@ float b = 2.5f;
 
 float result = a + b;
 ```
-
-With hardware floating-point support, the processor can execute floating-point operations using dedicated FPU instructions.
 
 The Cortex-M4F supports IEEE 754 single-precision floating-point operations.
 
@@ -314,8 +303,6 @@ The FPU is enabled through the Coprocessor Access Control Register (CPACR).
 
 For Cortex-M4F, CP10 and CP11 must be granted full access.
 
-Conceptually:
-
 ```c
 SCB->CPACR |= (0xF << 20);
 ```
@@ -324,7 +311,7 @@ The exact initialization sequence should follow the STM32 startup and compiler c
 
 ### 3.4 Lazy Stacking
 
-The Cortex-M4F also supports lazy floating-point context stacking.
+The Cortex-M4F supports lazy floating-point context stacking.
 
 When an interrupt occurs, the processor does not necessarily save the entire floating-point context immediately.
 
@@ -336,20 +323,26 @@ This reduces interrupt-entry overhead when floating-point operations are not use
 
 ---
 
-# 4. Semihosting and SWV/ITM Debugging
+# 4. Embedded Debugging Techniques
 
-Debug output is extremely useful during embedded development.
+Debugging is an essential part of embedded development.
 
-There are different ways to send debugging information from an STM32 to a PC.
+Unlike desktop applications, embedded systems often have limited resources and may not provide a conventional console or display.
 
-Two important concepts are:
+Different debugging techniques allow the firmware to communicate information to the developer.
+
+The important techniques include:
 
 1. Semihosting
-2. Serial Wire Viewer (SWV) using Instrumentation Trace Macrocell (ITM)
+2. SWV/ITM
+3. UART debugging
+4. SEGGER RTT
+5. ETM trace
+6. GPIO-based debugging
 
-They are related to debugging, but they work differently.
+## 4.1 Semihosting
 
-## 4.1 What is Semihosting?
+### What is Semihosting?
 
 Semihosting allows an embedded application to communicate with the debugger running on the host computer.
 
@@ -360,7 +353,7 @@ It can be used for:
 - Basic input/output operations.
 - Debugging applications without implementing a UART interface.
 
-For example:
+Example:
 
 ```c
 printf("Hello from STM32\n");
@@ -368,13 +361,11 @@ printf("Hello from STM32\n");
 
 When semihosting is configured, the output can be redirected through the debugger to the host PC.
 
-### 4.2 How Semihosting Works Internally
+### How Semihosting Works Internally
 
 Semihosting uses a special instruction to request a service from the debugger.
 
 On ARM Cortex-M, the instruction commonly used is BKPT.
-
-The basic flow:
 
 ```text
 STM32 Application
@@ -386,10 +377,13 @@ STM32 Application
    Semihosting
        |
        v
-    BKPT Instruction
+   BKPT Instruction
        |
        v
- Debug Monitor / Debugger
+ Debugger recognizes request
+       |
+       v
+ Performs requested operation
        |
        v
      PC Console
@@ -405,11 +399,16 @@ Detailed operation:
 6. The debugger performs the requested operation.
 7. The result is returned to the application.
 
-**Important limitation:** Semihosting depends on debugger support. If the debugger is not connected or semihosting is not configured correctly, the application may block or encounter a fault.
+**Limitations:**
 
-It is therefore generally unsuitable for production firmware or timing-critical applications.
+- Requires debugger support.
+- Can significantly slow down execution.
+- May block the application while waiting for debugger interaction.
+- Not suitable for production firmware or timing-critical applications.
 
-## 4.3 What is SWV?
+## 4.2 SWV and ITM
+
+### What is SWV?
 
 Serial Wire Viewer (SWV) is a debugging and trace technology supported by Cortex-M processors.
 
@@ -421,17 +420,15 @@ It can provide:
 - Data tracing.
 - Profiling information.
 
-SWV uses the Serial Wire Debug (SWD) infrastructure and the trace output mechanism.
+SWV uses the Serial Wire Debug infrastructure and trace output mechanism.
 
-The STM32F446RE supports SWV debugging.
-
-## 4.4 What is ITM?
+### What is ITM?
 
 Instrumentation Trace Macrocell (ITM) is a trace component inside the ARM Cortex-M processor.
 
 It provides stimulus ports through which software can send trace information.
 
-For example:
+Example:
 
 ```c
 ITM_SendChar('A');
@@ -439,7 +436,7 @@ ITM_SendChar('A');
 
 This sends a character through an ITM stimulus port.
 
-A typical debugging flow:
+### How ITM/SWV Works
 
 ```text
 STM32 Application
@@ -451,30 +448,198 @@ STM32 Application
  ITM Stimulus Port
        |
        v
-   TPIU / SWO
+      TPIU
        |
        v
- ST-LINK Debugger
+      SWO
        |
        v
+    ST-LINK
+       |
+       v
+ STM32CubeIDE
  SWV ITM Data Console
 ```
 
 The ITM output is transmitted through the SWO pin when the trace infrastructure is configured.
 
-### 4.5 Semihosting vs SWV/ITM
+### What Must Be Configured?
 
-| Feature | Semihosting | SWV/ITM |
-|---|---|---|
-| Communication | Debugger-mediated requests | Trace output |
-| Mechanism | BKPT instruction | ITM stimulus ports |
-| Requires debugger | Yes | Debug probe required for viewing |
-| Output speed | Generally slower | Generally faster |
-| Application blocking | Can block significantly | Usually lower overhead |
-| Typical use | Debug output and host I/O | Runtime tracing and debug messages |
-| Production suitability | Poor | Better, but still debug infrastructure |
+- Enable the trace infrastructure.
+- Configure the ITM stimulus port.
+- Configure the trace clock and SWO output.
+- Configure the debugger's SWV settings.
+- Set the correct core clock frequency.
+- Enable the required ITM port in the IDE.
 
-**Important distinction:** SWV/ITM is not semihosting. They are separate debugging mechanisms.
+**Important:** ITM/SWV is not semihosting. They are separate debugging mechanisms.
+
+## 4.3 UART Debugging
+
+UART is one of the most common debugging methods in embedded development.
+
+The microcontroller sends debugging messages through a UART peripheral to a USB-to-UART converter or an onboard ST-LINK virtual COM port.
+
+Example:
+
+```text
+STM32
+  |
+  | UART TX
+  v
+USB-to-UART Converter
+  |
+  v
+PC Serial Terminal
+```
+
+Example code:
+
+```c
+printf("SPI initialized successfully\r\n");
+```
+
+The standard library's `printf()` output must be redirected to the UART transmit function.
+
+### Advantages
+
+- Simple to implement.
+- Works without a debugger.
+- Can be used in production firmware.
+- Supported by almost every microcontroller.
+
+### Limitations
+
+- Requires UART configuration and hardware connections.
+- Consumes UART bandwidth.
+- Large amounts of output can affect timing.
+- Blocking UART transmission can delay other tasks.
+
+## 4.4 SEGGER RTT
+
+RTT stands for Real-Time Transfer.
+
+It is a debugging communication mechanism developed by SEGGER.
+
+It allows the target application to exchange data with the host through the debug interface.
+
+Unlike UART, it does not require a separate serial communication peripheral or additional TX/RX wiring.
+
+### How RTT Works
+
+```text
+STM32 Application
+       |
+       v
+    RTT API
+       |
+       v
+   RTT Control Block
+       |
+       v
+     RAM Buffer
+       |
+       v
+  Debug Probe / ST-LINK*
+       |
+       v
+     PC Terminal
+```
+
+RTT uses memory buffers in the target RAM.
+
+The debugger accesses these buffers through the debug interface.
+
+*Probe support depends on the debugger and configuration. SEGGER J-Link provides native RTT support; do not assume every ST-LINK setup supports it directly.*
+
+### Advantages
+
+- High-speed debugging communication.
+- No additional UART pins required.
+- Supports bidirectional communication.
+- Useful for logging and interactive debugging.
+
+## 4.5 ETM – Embedded Trace Macrocell
+
+ETM provides instruction-level execution tracing.
+
+Unlike ITM, which can send software-generated messages, ETM can provide information about the processor's instruction execution flow.
+
+It is useful for:
+
+- Instruction execution tracing.
+- Understanding complex program behavior.
+- Finding timing-related problems.
+- Analyzing unexpected execution paths.
+
+### How ETM Works
+
+```text
+Cortex-M Processor
+       |
+       v
+      ETM
+       |
+       v
+Trace Output Interface
+       |
+       v
+External Trace Probe
+       |
+       v
+Trace Analysis Software
+```
+
+ETM is more advanced than basic ITM logging and generally requires suitable trace hardware and probe support.
+
+**Important:** STM32F446RE has SWV/ITM support, but do not assume that it exposes an ETM instruction-trace facility. Check the specific MCU and debug-probe capabilities before planning ETM-based debugging.
+
+## 4.6 GPIO-Based Debugging
+
+GPIO debugging is a simple but powerful technique.
+
+A GPIO pin is toggled at important points in the firmware. An oscilloscope or logic analyzer measures the pin.
+
+Example:
+
+```c
+GPIO_WriteToOutputPin(GPIOA, 5, SET);
+
+// Critical operation
+
+GPIO_WriteToOutputPin(GPIOA, 5, RESET);
+```
+
+The pulse width indicates how long the operation took.
+
+### Applications
+
+- Measuring ISR execution time.
+- Checking whether an interrupt occurs.
+- Measuring execution latency.
+- Finding timing bottlenecks.
+- Debugging communication sequences.
+
+## 4.7 Comparison of Debugging Techniques
+
+| Technique | Main Purpose | Communication Method | Additional Hardware |
+|---|---|---|---|
+| Semihosting | Host input/output | Debugger-mediated BKPT | Debug probe |
+| SWV/ITM | Software trace messages | SWO | Compatible debug probe |
+| UART | Serial logging | UART TX/RX | UART interface or VCP |
+| SEGGER RTT | High-speed logging | Debug interface + RAM buffers | Compatible debug probe |
+| ETM | Instruction-level trace | Dedicated trace interface | Compatible trace probe |
+| GPIO debugging | Timing and event monitoring | GPIO electrical signal | Oscilloscope/logic analyzer |
+
+### Which Technique Should Be Used?
+
+- **Quick debugging:** UART or ITM.
+- **Debugging without UART pins:** ITM/SWV, if supported.
+- **High-speed logging:** RTT with a compatible probe.
+- **Timing measurement:** GPIO + oscilloscope.
+- **SPI protocol investigation:** Logic analyzer.
+- **Instruction execution tracing:** ETM, where supported.
+- **Host file/input/output services:** Semihosting.
 
 ---
 
@@ -529,12 +694,10 @@ This is called polling or busy-waiting.
 
 A non-blocking function starts an operation and returns without waiting for the entire transfer to finish.
 
-The application can continue performing other work while the SPI peripheral handles communication.
-
 Example:
 
 ```c
-SPI_SendDataIT(SPI2, TxBuffer, Len);
+SPI_SendDataIT(&SPI2Handle, TxBuffer, Len);
 ```
 
 The function:
@@ -545,9 +708,7 @@ The function:
 4. Enables the required SPI interrupt.
 5. Returns immediately.
 
-The actual data transfer is handled by the SPI interrupt handler.
-
-### Example execution
+The actual transfer is handled by the SPI interrupt handler.
 
 ```text
 Main Application
@@ -572,7 +733,7 @@ Main Application
  Callback Function
 ```
 
-### Important difference
+### Important Difference
 
 | Blocking | Non-Blocking |
 |---|---|
@@ -638,19 +799,17 @@ if ((pSPIx->SR & (1 << SPI_SR_RXNE)) &&
 
 Error interrupts can be enabled using ERRIE.
 
-For example, the processor can respond to:
+The processor can respond to errors such as:
 
-- Overrun errors.
-- Mode faults.
-- Frame format errors.
+- Overrun.
+- Mode fault.
+- Frame format error.
 
 Error handling is important because an interrupt-driven application should not silently continue after a communication failure.
 
 ---
 
 # 7. SPI Interrupt-Based Send and Receive APIs
-
-Now we can understand how the SPI driver uses interrupts to perform non-blocking communication.
 
 The driver maintains a handle containing the peripheral configuration, buffer pointers, transfer lengths, and current state.
 
@@ -699,7 +858,6 @@ uint8_t SPI_SendDataIT(SPI_Handle_t *pSPIHandle,
 
         pSPIHandle->TxState = SPI_BUSY_IN_TX;
 
-        // Enable TXE interrupt
         pSPIHandle->pSPIx->CR2 |= (1 << SPI_CR2_TXEIE);
     }
 
@@ -727,7 +885,6 @@ uint8_t SPI_ReceiveDataIT(SPI_Handle_t *pSPIHandle,
 
         pSPIHandle->RxState = SPI_BUSY_IN_RX;
 
-        // Enable RXNE interrupt
         pSPIHandle->pSPIx->CR2 |= (1 << SPI_CR2_RXNEIE);
     }
 
@@ -735,13 +892,36 @@ uint8_t SPI_ReceiveDataIT(SPI_Handle_t *pSPIHandle,
 }
 ```
 
-This is a conceptual implementation. A production driver must also account for master/slave operation, full/half duplex, transfer size, and error conditions.
+This is a conceptual implementation. A production driver must also account for master/slave operation, full/half duplex, transfer size, clock generation, and error conditions.
 
-### 7.4 SPI Interrupt Handler
+### 7.4 Important: Master Receive Requires Clock Generation
+
+SPI is synchronous. The slave cannot independently generate SCK.
+
+When STM32 is the master:
+
+- STM32 generates SCK.
+- Arduino responds to the clock.
+- Both devices exchange one bit at a time.
+- Each transmitted frame also generates a received frame.
+
+Therefore, if STM32 wants to receive a message from Arduino, it must generate clock pulses.
+
+A common approach is to transmit dummy bytes:
+
+```c
+uint8_t dummy = 0xFF;
+```
+
+The STM32 transmits dummy data while simultaneously receiving the Arduino's data.
+
+This is called clocking out the receive data.
+
+**Important:** An interrupt-based receive API that only enables RXNEIE cannot independently initiate a master-mode receive operation. It must be coordinated with transmission or another mechanism that generates SCK.
+
+### 7.5 SPI Interrupt Handler
 
 The interrupt handler checks the status flags and performs the required operation.
-
-Conceptually:
 
 ```c
 void SPI2_IRQHandler(void)
@@ -756,7 +936,7 @@ The IRQ handling function can process:
 2. RXNE interrupt.
 3. Error interrupt.
 
-### 7.5 Transmit Handling
+### 7.6 Transmit Handling
 
 When TXE is set:
 
@@ -768,7 +948,7 @@ When TXE is set:
 
 The final transfer must still be allowed to complete before reporting transmission completion.
 
-### 7.6 Receive Handling
+### 7.7 Receive Handling
 
 When RXNE is set:
 
@@ -778,11 +958,9 @@ When RXNE is set:
 4. Decrement the remaining length.
 5. Disable RXNEIE when the requested data has been received.
 
-### 7.7 Application Callback
+### 7.8 Application Callback
 
 After the transfer completes, the driver can notify the application through a callback.
-
-For example:
 
 ```c
 void SPI_ApplicationEventCallback(SPI_Handle_t *pSPIHandle,
@@ -824,15 +1002,15 @@ For every transmitted frame, the SPI peripheral simultaneously receives a frame.
 Consider this example:
 
 ```text
-STM32 Master                 SPI Peripheral
+STM32 Master                 Arduino Slave
 
-Transmit Byte A  --------->  Slave
+Transmit Byte A  --------->  Receives Byte A
 
-Receive Byte A  <---------   Slave
+Receive Byte A   <---------  Transmits Byte A
 
-Transmit Byte B  --------->  Slave
+Transmit Byte B  --------->  Receives Byte B
 
-Receive Byte B  <---------   Slave
+Receive Byte B   <---------  Transmits Byte B
 ```
 
 Even if the application only wants to transmit data, the receive side is still active.
@@ -841,27 +1019,7 @@ If the processor does not read incoming data, the receive buffer can become full
 
 When another frame arrives before the previous data is read, OVR can occur.
 
-### 8.2 Example Scenario
-
-Suppose the STM32 sends five bytes:
-
-```text
-Byte 1 → 0x48
-Byte 2 → 0x65
-Byte 3 → 0x6C
-Byte 4 → 0x6C
-Byte 5 → 0x6F
-```
-
-If the receiver does not read the incoming data:
-
-1. First byte arrives.
-2. RXNE becomes 1.
-3. Second byte arrives before the first is read.
-4. OVR becomes 1.
-5. The receive sequence is no longer reliable.
-
-### 8.3 How to Clear OVR?
+### 8.2 How to Clear OVR?
 
 For the STM32F446 SPI peripheral, the documented clearing sequence is:
 
@@ -879,13 +1037,7 @@ temp = SPI2->SR;
 (void)temp;
 ```
 
-This sequence clears the OVR condition.
-
-**Important:** Follow the reference manual for the exact flag-clearing sequence. Different SPI peripheral implementations may have different requirements.
-
-### 8.4 How to Prevent OVR?
-
-There are several approaches:
+### 8.3 How to Prevent OVR?
 
 - Enable RXNE interrupt and read received data.
 - Use DMA for high-speed or large transfers.
@@ -896,100 +1048,105 @@ There are several approaches:
 
 ---
 
-# 9. Practical Exercise: Arduino-to-STM32 SPI Communication
+# 9. Practical Exercise: STM32 Master – Arduino Slave Communication
 
 This exercise combines SPI interrupt handling, debugging output, and practical hardware communication.
 
-### Objective
+## Objective
 
 Develop an application in which:
 
-- Arduino acts as the SPI master.
-- STM32F446RE acts as the SPI slave.
-- The user sends a message through Arduino IDE Serial Monitor.
-- Arduino receives the message from the Serial Monitor.
-- Arduino transfers the message to STM32 through SPI.
-- STM32 receives the message using interrupt-based SPI communication.
-- STM32 prints the received message through SWV/ITM.
+- STM32F446RE acts as SPI master.
+- Arduino UNO acts as SPI slave.
+- User enters a message through Arduino IDE Serial Monitor.
+- Arduino receives the message through its UART interface.
+- Arduino stores the message in a buffer.
+- STM32 initiates SPI communication and generates SCK.
+- STM32 receives the Arduino message using interrupt-based SPI communication.
+- STM32 displays the received message through SWV/ITM.
 
-### System Architecture
+## 9.1 System Architecture
 
 ```text
-              USER
-                |
-                v
+               USER
+                 |
+                 v
        Arduino IDE Serial Monitor
-                |
-                v
+                 |
+                 v
           Arduino UNO
-          SPI MASTER
-                |
-                |
-          SPI Communication
-                |
-                v
-         STM32F446RE
-          SPI SLAVE
-                |
-                v
-         SPI Interrupt
-                |
-                v
-       Receive Buffer (RAM)
-                |
-                v
-          ITM / SWV
-                |
-                v
-         STM32CubeIDE
-         SWV ITM Console
+            UART RX
+                 |
+                 v
+           Message Buffer
+                 |
+                 v
+          Arduino SPI Slave
+                 |
+                 |
+           SPI Communication
+                 |
+                 v
+          STM32F446RE
+           SPI MASTER
+                 |
+                 v
+           SPI Interrupt
+                 |
+                 v
+           Receive Buffer
+                 |
+                 v
+             ITM / SWV
+                 |
+                 v
+          STM32CubeIDE
+          SWV ITM Console
 ```
 
-### 9.1 Hardware Connections
+## 9.2 Hardware Connections
 
 | Arduino UNO | STM32F446RE |
 |---|---|
 | D13 – SCK | PB13 – SPI2_SCK |
 | D11 – MOSI | PB15 – SPI2_MOSI |
 | D12 – MISO | PB14 – SPI2_MISO |
-| D10 – CS | PB12 – SPI2_NSS |
+| D10 – CS | Dedicated STM32 GPIO output |
 | GND | GND |
 
-Use a suitable level shifter if connecting 5 V Arduino UNO signals to the 3.3 V STM32.
+Use a suitable level shifter because Arduino UNO uses 5 V logic and STM32F446RE uses 3.3 V logic.
 
-### 9.2 Application Workflow
+The STM32 master controls CS. The Arduino slave monitors CS to determine when a transaction begins and ends.
+
+## 9.3 Application Workflow
 
 1. User opens Arduino IDE Serial Monitor.
 2. User enters a message.
 3. Arduino reads the message from its UART interface.
-4. Arduino pulls CS LOW.
-5. Arduino transmits the message through SPI.
-6. STM32 receives each byte through SPI interrupts.
-7. STM32 stores the incoming bytes in a receive buffer.
-8. After the complete message is received, STM32 sends it to the ITM stimulus port.
-9. The message appears in the STM32CubeIDE SWV ITM Data Console.
+4. Arduino stores the message in its transmit buffer.
+5. STM32 asserts CS LOW.
+6. STM32 starts SPI communication and generates SCK.
+7. STM32 transmits dummy bytes while receiving the Arduino's buffered message.
+8. Arduino shifts out its stored message.
+9. STM32 receives each byte through SPI interrupts.
+10. STM32 stores the incoming bytes in a receive buffer.
+11. After the complete message is received, STM32 sends it to the ITM stimulus port.
+12. The message appears in the STM32CubeIDE SWV ITM Data Console.
 
-### 9.3 Why Use Interrupt-Based Reception?
+### Important Design Considerations
 
-In polling mode, the processor continuously checks RXNE.
-
-In interrupt mode, the SPI peripheral generates an interrupt whenever received data becomes available.
-
-This allows the application to perform other operations while waiting for incoming SPI data.
-
-### 9.4 Important Design Considerations
-
-- Configure STM32 SPI2 as slave.
-- Configure Arduino as SPI master.
+- Configure STM32 SPI2 as master.
+- Configure Arduino as SPI slave.
 - Ensure both devices use the same SPI mode.
 - Ensure both devices use the same bit order.
 - Configure CS correctly.
+- Ensure STM32 generates sufficient clock pulses.
 - Make sure the STM32 receive buffer has sufficient capacity.
-- Handle message termination using a newline, fixed length, or another defined protocol.
+- Handle message termination using a fixed length, delimiter, or defined protocol.
 - Read the SPI data register when RXNE becomes set.
 - Handle OVR and other error flags.
 
-A useful improvement is to include a message length or delimiter in the communication protocol rather than assuming that every transfer contains a fixed number of bytes.
+**Important protocol consideration:** Arduino cannot spontaneously transmit a message through SPI while acting as a slave. It must first receive the message through UART, buffer it, and then shift it out when the STM32 master generates clock pulses.
 
 ---
 
@@ -1008,15 +1165,14 @@ Arduino Serial Monitor
          |
          v
       Arduino
+       SPI Slave
          |
          v
-     SPI Master
+      STM32
+      SPI Master
          |
          v
-    STM32 SPI Slave
-         |
-         v
-    SPI Interrupt
+     SPI Interrupt
          |
          v
      Receive Buffer
@@ -1032,18 +1188,17 @@ However, the expected message was not appearing in the SWV ITM Data Console.
 
 This meant that the complete communication path needed to be investigated.
 
-The problem could have originated from:
+Possible problem areas included:
 
 - Arduino serial reception.
-- Arduino SPI transmission.
-- Hardware connections.
-- STM32 SPI configuration.
+- Arduino SPI slave configuration.
+- STM32 SPI master configuration.
+- CS/NSS handling.
+- SPI clock generation.
 - SPI interrupt configuration.
 - Receive API implementation.
 - Receive buffer management.
 - ITM/SWV configuration.
-
-Instead of immediately modifying the code, the debugging process focused on checking the peripheral configuration and communication behavior.
 
 ## 10.2 Step 1: Rechecking SPI Configuration Registers
 
@@ -1069,56 +1224,87 @@ The following parameters were rechecked:
 - NVIC interrupt enable.
 - SPI status flags.
 
-This helped narrow down the problem to the SPI receive and configuration handling.
-
 ## 10.3 Step 2: Investigating the MODF Error
 
 During debugging, the MODF flag was found to be HIGH.
 
 This was a critical observation.
 
-MODF indicates that the SPI peripheral has detected a mode fault.
+### Why Was MODF Occurring?
 
-In hardware-NSS master mode, an unexpected LOW level on NSS can cause this condition.
+The STM32 was intended to operate as the SPI master, while Arduino was the SPI slave.
 
-When MODF occurs:
+However, the STM32 master must manage its NSS/CS configuration correctly.
 
-- The MODF flag is set.
-- SPE is cleared by hardware.
-- MSTR is cleared by hardware.
-- The STM32 can no longer operate as the intended SPI master.
+When software slave management is disabled (SSM = 0), the STM32 monitors its hardware NSS input for master-mode fault detection.
 
-This explains why the peripheral can appear to enter slave mode unexpectedly.
+If NSS becomes LOW unexpectedly while the peripheral is configured for hardware NSS input management, MODF can be generated.
 
-### Important debugging observation
+This is especially important when the same physical NSS line is being used as the chip-select signal for the Arduino slave.
 
-During investigation, the problem was traced to the receive function implementation.
+### How Software NSS Management Solves This
 
-The receive function was not working correctly, and the resulting configuration/state handling was associated with the MODF condition.
+One common solution is to use software NSS management on the STM32:
 
-This highlighted the importance of verifying not only the SPI initialization function but also the implementation of individual driver APIs.
+```c
+SPI_SSMConfig(SPI2, ENABLE);
+SPI_SSIConfig(SPI2, ENABLE);
+```
 
-**Technical note:** A receive function does not inherently cause MODF. MODF is caused by the peripheral's mode-fault conditions. Therefore, when documenting or debugging this issue, verify the actual NSS configuration, CR1 values, and register changes before concluding that a receive API directly generated the fault.
+Conceptually:
 
-## 10.4 Step 3: Why Register Inspection Was Not Enough
+- SSM = 1 enables software slave management.
+- SSI = 1 keeps the internal NSS state HIGH.
+- Hardware NSS monitoring is no longer used to determine master-mode validity.
 
-Checking the configuration registers is important, but it does not always prove that the physical communication is correct.
+The external CS signal for Arduino should then be controlled separately through a normal STM32 GPIO output.
 
 For example:
 
-- GPIO alternate functions can be configured incorrectly.
-- The SPI clock may not be generated.
-- MOSI may not contain the expected data.
-- CS may not be asserted correctly.
-- Clock polarity and phase may not match.
+```text
+STM32 PB12 (GPIO Output) ------> Arduino CS
+```
 
-Therefore, the next step was to inspect the actual communication signals.
+This allows the STM32 to assert the Arduino's CS LOW without causing its own SPI peripheral to interpret that external LOW level as a master-mode fault.
+
+**Important:** This is one possible explanation for the observed MODF. The exact cause must be verified using the CR1 configuration, NSS pin configuration, and register values at the time of the fault.
+
+### What Happens When MODF Occurs?
+
+- MODF flag is set.
+- MSTR is cleared by hardware.
+- SPE is cleared by hardware.
+- Master operation is disrupted.
+
+Consequently, the STM32 may appear to have entered slave mode automatically.
+
+This was an important clue during the debugging process.
+
+## 10.4 Step 3: Investigating the Receive API
+
+During the investigation, the receive function was also found not to be working correctly.
+
+This highlighted an important distinction between SPI transmission and reception in master mode.
+
+When the STM32 master wants to receive data:
+
+1. It must generate SCK.
+2. It must transmit dummy data to generate clock pulses.
+3. Arduino shifts out its stored data.
+4. STM32 receives the incoming data.
+5. RXNE becomes HIGH.
+6. The SPI interrupt handler reads SPI_DR.
+7. The received byte is stored in the buffer.
+
+Simply enabling RXNEIE does not generate SCK.
+
+Therefore, an interrupt-based receive API must be designed to coordinate the transmit and receive operations in master mode.
 
 ## 10.5 Step 4: Protocol Decoding Using Saleae Logic Analyzer
 
-The Saleae Logic Analyzer was used to inspect the SPI communication.
+Register inspection alone was not sufficient to establish whether the physical communication was correct.
 
-This was an important step because it allowed the physical signals to be verified independently of the firmware's interpretation.
+The Saleae Logic Analyzer was used to inspect the SPI communication.
 
 The following signals were monitored:
 
@@ -1129,14 +1315,12 @@ The following signals were monitored:
 
 The SPI protocol decoder was configured according to the communication settings.
 
-Important decoder settings:
-
 | Parameter | Configuration |
 |---|---|
 | Clock | SCK |
 | MOSI | MOSI |
 | MISO | MISO |
-| Enable | CS/NSS |
+| Enable | CS |
 | Clock polarity | According to SPI configuration |
 | Clock phase | According to SPI configuration |
 | Bit order | MSB first |
@@ -1144,26 +1328,26 @@ Important decoder settings:
 
 ### What Protocol Decoding Helped Verify
 
-1. Whether Arduino was actually transmitting data.
-2. Whether SCK pulses were present.
-3. Whether MOSI contained the expected message.
-4. Whether CS was asserted correctly.
-5. Whether the decoded bytes matched the Serial Monitor input.
+1. Whether STM32 was generating SCK.
+2. Whether CS was asserted correctly.
+3. Whether STM32 was transmitting dummy data.
+4. Whether Arduino was shifting out the expected message on MISO.
+5. Whether the decoded bytes matched the original Serial Monitor message.
 
-This separated physical communication problems from STM32 software problems.
+This separated physical communication problems from firmware-level problems.
 
-## 10.6 Step 5: Resolving the Problem
+## 10.6 Step 5: Resolution and Debugging Approach
 
 The debugging process involved:
 
 1. Rechecking SPI configuration registers.
 2. Investigating the MODF status flag.
-3. Examining the SPI receive API implementation.
-4. Checking the actual communication signals with the logic analyzer.
-5. Using protocol decoding to verify transmitted data.
-6. Identifying and resolving the receive-side/configuration issue.
-
-The key lesson was that peripheral debugging requires both register-level investigation and physical signal-level verification.
+3. Examining the NSS management configuration.
+4. Inspecting the SPI receive API implementation.
+5. Checking whether the master was generating sufficient clock pulses.
+6. Verifying the actual SPI signals using the logic analyzer.
+7. Using protocol decoding to verify the transmitted and received bytes.
+8. Resolving the receive-side and configuration issues.
 
 ### Debugging Lessons Learned
 
@@ -1171,11 +1355,23 @@ The key lesson was that peripheral debugging requires both register-level invest
 |---|---|
 | Message not appearing in ITM | Verify the complete data path |
 | SPI communication failure | Inspect CR1, CR2 and SR |
-| MODF flag HIGH | Check NSS management and MSTR/SPE |
-| Receive API not working | Inspect RXNE handling and buffer updates |
-| Uncertain SPI transmission | Use a logic analyzer |
+| MODF flag HIGH | Check SSM, SSI and NSS configuration |
+| Unexpected master-mode loss | Inspect MSTR and SPE |
+| Receive API not working | Inspect RXNE handling and clock generation |
+| Missing SCK | Verify master transmission |
+| Missing Arduino response | Check slave configuration, CS and MISO |
 | Incorrect decoded message | Check SPI mode, bit order and data width |
-| Missing receive data | Verify CS, SCK, MOSI and interrupt handling |
+| Missing receive data | Verify CS, SCK, MISO and interrupt handling |
+
+### Most Important Debugging Lesson
+
+A successful embedded communication system requires verification at multiple levels:
+
+1. **Register level:** Are peripheral registers configured correctly?
+2. **Processor level:** Are interrupts and NVIC configured correctly?
+3. **Driver level:** Are APIs managing buffers and peripheral states correctly?
+4. **Hardware level:** Are the electrical signals correct?
+5. **Protocol level:** Are the transmitted and received bytes correct?
 
 ---
 
@@ -1203,61 +1399,73 @@ It occurs when new receive data arrives before the previous received data has be
 
 Read SPI_DR followed by SPI_SR, according to the peripheral reference manual.
 
+**Q6. Why does an SPI master need to transmit dummy bytes to receive data?**
+
+Because the master generates the SPI clock. Transmitting dummy bytes generates clock pulses that allow the slave to shift out its data.
+
 ## Interrupts and Processor
 
-**Q6. What is an exception?**
+**Q7. What is an exception?**
 
 An exception is an event that causes the processor to execute a dedicated exception handler.
 
-**Q7. What is the NVIC?**
+**Q8. What is the NVIC?**
 
 The Nested Vectored Interrupt Controller manages interrupt requests, priorities, and exception entry.
 
-**Q8. What is interrupt nesting?**
+**Q9. What is interrupt nesting?**
 
 It is the ability of a higher-priority interrupt to preempt a lower-priority interrupt.
 
-**Q9. What happens when an interrupt occurs?**
-
-The processor saves its exception context, executes the corresponding handler, restores the context, and resumes normal execution.
-
-## Driver Development
-
-**Q10. What is the difference between blocking and non-blocking APIs?**
-
-Blocking APIs wait for an operation to complete. Non-blocking APIs initiate the operation and return while it continues through interrupts or DMA.
-
-**Q11. Why use interrupt-based SPI communication?**
-
-It reduces CPU busy-waiting and allows the application to perform other tasks while communication is in progress.
-
-**Q12. Why do we maintain a driver handle?**
-
-The handle stores the peripheral configuration, buffer pointers, transfer lengths, and driver state required to manage asynchronous operations.
-
-**Q13. Why should an ISR be short?**
+**Q10. Why should an ISR be short?**
 
 Long interrupt handlers increase interrupt latency, delay other interrupts, and reduce overall system responsiveness.
 
+## Driver Development
+
+**Q11. What is the difference between blocking and non-blocking APIs?**
+
+Blocking APIs wait for an operation to complete. Non-blocking APIs initiate the operation and return while it continues through interrupts or DMA.
+
+**Q12. Why use interrupt-based SPI communication?**
+
+It reduces CPU busy-waiting and allows the application to perform other tasks while communication is in progress.
+
+**Q13. Why do we maintain a driver handle?**
+
+The handle stores the peripheral configuration, buffer pointers, transfer lengths, and driver state required to manage asynchronous operations.
+
+**Q14. Can an SPI slave generate the clock?**
+
+No. In conventional SPI operation, the master generates SCK.
+
 ## Debugging
 
-**Q14. What causes MODF?**
+**Q15. What causes MODF?**
 
 A mode fault can occur when the SPI peripheral detects an invalid master-mode NSS condition, particularly when hardware NSS management is used.
 
-**Q15. What happens when MODF occurs?**
+**Q16. What happens when MODF occurs?**
 
 The hardware clears SPE and MSTR, disrupting master operation.
 
-**Q16. What is semihosting?**
+**Q17. How can software NSS management help prevent MODF?**
+
+With SSM enabled and SSI set appropriately, the peripheral uses internal software NSS management instead of monitoring the external NSS input for master-mode validity.
+
+**Q18. What is semihosting?**
 
 Semihosting allows an embedded application to request input/output services from a debugger running on the host computer.
 
-**Q17. What is SWV/ITM?**
+**Q19. What is SWV/ITM?**
 
 SWV is a trace mechanism, and ITM provides software-generated trace messages through stimulus ports.
 
-**Q18. Why use a logic analyzer during SPI debugging?**
+**Q20. What is the difference between ITM and UART debugging?**
+
+ITM uses the processor's trace infrastructure and SWO output, whereas UART uses a dedicated serial peripheral and TX/RX communication lines.
+
+**Q21. Why use a logic analyzer during SPI debugging?**
 
 It allows physical SPI signals to be captured and decoded, helping distinguish hardware/protocol problems from firmware problems.
 
@@ -1270,16 +1478,18 @@ Through this advanced SPI driver development exercise, the following concepts we
 - Understanding SPI status flags at register level.
 - Understanding Cortex-M4 exception handling.
 - Understanding FPU and software floating-point operations.
-- Understanding semihosting and SWV/ITM debugging.
+- Understanding semihosting and alternative debugging techniques.
 - Differentiating blocking and non-blocking APIs.
 - Developing interrupt-driven SPI transmission and reception.
 - Understanding RXNE, TXE, MODF, OVR and BSY.
-- Implementing Arduino-to-STM32 SPI communication.
+- Implementing STM32-master and Arduino-slave SPI communication.
+- Understanding why the SPI master must generate clock pulses for reception.
 - Investigating receive API implementation issues.
 - Debugging mode faults through register inspection.
 - Verifying communication through Saleae protocol decoding.
+- Understanding the difference between software debugging and hardware-level debugging.
 
-**Most important lesson:**
+## Final Lesson
 
 Embedded debugging should never depend on firmware assumptions alone.
 
