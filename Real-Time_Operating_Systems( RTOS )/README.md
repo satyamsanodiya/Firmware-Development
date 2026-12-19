@@ -78,6 +78,9 @@ The concepts will be implemented on STM32 microcontrollers using FreeRTOS.
 
 Practical exercises will focus on converting traditional bare-metal applications into multitasking applications and understanding the benefits and trade-offs of RTOS-based firmware architecture.
 
+# Some links for more detailed info
+https://www.freertos.org/Documentation/02-Kernel/03-Supported-devices/02-Customization
+
 ## Goal
 
 Develop the ability to design and implement real-time embedded applications using task scheduling, synchronization, inter-task communication and efficient resource management.
