@@ -1,394 +1,526 @@
-# 02 · FreeRTOS task management on STM32F446RE
+# FreeRTOS scheduling, context switching and SystemView
 
-**Part 1 of 2** · [Scheduling, context switching and SystemView →](Scheduling_and_Tracing/README.md)
+**Part 2 of 2** · [← Task creation, states and memory](../README.md)
 
-Two tasks can run the same C function, pause at different instructions and later continue with different local variables. The STM32F446RE has one Cortex-M4 core. What keeps those two executions separate?
+One event in the STM32F446RE Hello World recording explains the difference between a tick and a context switch. SysTick interrupts `task-2`, the kernel updates time, and the CPU **returns to task-2**. A different task runs later.
 
-Each task has a **task control block (TCB)** and a **stack**. The kernel uses the TCB to track the task and find its saved execution context. The stack holds the task's unfinished work. At any instant, only one task can execute on this core.
+Three separate questions explain this sequence.
 
-These notes use the native FreeRTOS API and the single-core GCC `ARM_CM4F` port, without MPU isolation. The project configuration determines the available APIs and memory sizes. The examples use explicit assumptions so they can be compared with a local STM32CubeIDE build.
-
-| Revision question | Section |
+| Question | Mechanism |
 |---|---|
-| Where do task APIs live? | [Source map](#1-source-map) |
-| How does a C function become a task? | [Creation and implementation](#2-creation-and-implementation) |
-| What survives a switch? | [TCB and stack](#3-tcb-and-stack) |
-| Why is a task waiting? | [States and kernel lists](#4-states-and-kernel-lists) |
-| How much RAM is available? | [Memory sizing](#5-memory-sizing) |
-| What happens when a task ends? | [Deletion and cleanup](#6-deletion-and-cleanup) |
-| What are Idle and Tmr Svc doing? | [Kernel tasks and hooks](#7-kernel-tasks-and-hooks) |
-| What should I be able to explain? | [Revision checks](#8-revision-checks) |
+| Which tasks can run now? | Events, timeouts and state lists maintained by the kernel |
+| Which eligible task should run next? | The scheduling policy and priority ready lists |
+| How does the core resume that task? | The Cortex-M4F port saves and restores registers through PendSV |
 
-## 1. Source map
+**Scope** · Single-core STM32F446RE, native FreeRTOS and the GCC `ARM_CM4F` port. The standard periodic SysTick path is used for the examples. Generated Cube projects can route handlers differently. The worked timings are illustrative. Section 8 identifies the actual SystemView observations.
 
-In a Cube project the kernel often sits under `Middlewares/Third_Party/FreeRTOS/Source/`. In an upstream checkout, the paths below start at the [FreeRTOS-Kernel root](https://github.com/FreeRTOS/FreeRTOS-Kernel). The actual files compiled by the project take precedence over the latest upstream version.
+[Policies](#1-scheduling-policies) · [Timeline](#2-a-worked-schedule) · [Ticks](#3-ticks-and-periodic-work) · [Startup](#4-scheduler-startup) · [Tick ISR](#5-the-tick-interrupt) · [Registers](#6-context-switching-on-cortex-m4f) · [Counters](#7-systick-and-the-cycle-counter) · [SystemView](#8-single-shot-tracing-in-systemview) · [Debugging](#9-debugging-and-revision)
 
-| File | What to look for |
+## 1. Scheduling policies
+
+### Fixed priorities
+
+At each scheduling decision the single-core scheduler selects a task from the highest-priority non-empty ready list. Higher numeric **task** priorities have precedence. With `configMAX_PRIORITIES = 5`, valid task priorities are 0 through 4.
+
+A task's priority matters only while it can run. A blocked priority-4 task uses no CPU while waiting. A priority-1 task can run during that wait. An interrupt can execute over either task, subject to the processor's interrupt-priority and masking rules.
+
+### Three configurations to distinguish
+
+| Policy | `configUSE_PREEMPTION` | `configUSE_TIME_SLICING` | A higher-priority task becomes Ready | Equal-priority tasks stay Ready |
+|---|---:|---:|---|---|
+| Preemptive with time slicing | 1 | 1 | The kernel can preempt the current task as soon as switching is allowed. | A tick can rotate execution to a peer. |
+| Preemptive without time slicing | 1 | 0 | Higher-priority preemption still works. | The tick alone does not rotate peers simply because they are equal. Blocking, yielding and other scheduling events can still change the running task. |
+| Cooperative | 0 | Ignored for automatic tick rotation | Making a task Ready does not normally force the running task off the core. | The running task must reach a scheduling point, such as a yield or a blocking operation. |
+
+In cooperative mode, hardware interrupts still execute. A tick can expire a delay even if the newly Ready task must wait. An ISR can also explicitly request a switch using the appropriate port mechanism.
+
+**Round robin** describes how a scheduling decision rotates among peers at the same priority. **Time slicing** adds periodic opportunities for that rotation. Equal priority does not guarantee equal measured CPU time. A task may block early, yield voluntarily or be interrupted partway through its turn.
+
+### What triggers a scheduling decision?
+
+| Event | Possible result |
 |---|---|
-| [include/FreeRTOS.h](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/include/FreeRTOS.h) | Common types, configuration checks and port definitions. Include it before the individual API headers. |
-| [include/task.h](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/include/task.h) | Public task declarations, task handles, API descriptions and units |
-| [tasks.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/tasks.c) | Task creation, the private TCB structure, state transitions, ready lists and scheduling decisions |
-| [list.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/list.c) and [include/list.h](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/include/list.h) | List insertion, removal, item ownership and iteration |
-| [timers.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/timers.c) | Software timer commands, expiry handling and the timer service task |
-| [portable/GCC/ARM_CM4F/port.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/portable/GCC/ARM_CM4F/port.c) and [portmacro.h](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/portable/GCC/ARM_CM4F/portmacro.h) | Initial stack frame, exception handlers, yielding and interrupt masking |
-| [portable/MemMang](https://github.com/FreeRTOS/FreeRTOS-Kernel/tree/main/portable/MemMang) | The selected allocator, such as `heap_4.c`, supplies dynamic storage. A build normally links one allocation implementation. |
-| Project file `FreeRTOSConfig.h` | Tick rate, priorities, allocation options, optional APIs, hooks and interrupt settings |
-| STM32 startup file, linker script and build map | Exception-vector names, RAM regions, startup stack and actual placement of globals |
+| A task blocks for a queue or delay | The running task becomes ineligible, so the scheduler chooses another. |
+| A task releases a semaphore | A higher-priority waiter can preempt the sender in preemptive mode. |
+| A peripheral ISR wakes a task | The ISR uses an allowed `...FromISR()` API and requests a switch if required. The task can start before the next tick. |
+| A tick expires a delay | The task becomes Ready. Its priority and the active policy determine whether it runs. |
+| A task calls `taskYIELD()` | The scheduler reselects from the highest runnable priority. The same task can win again. |
 
-**How to follow an API in STM32CubeIDE.** Open its declaration in `task.h` to check its parameters and return type. Search for its definition in `tasks.c`. For a processor-specific operation, follow the port macro into the selected port directory. A function with a `prv` prefix is an internal helper and can change between releases.
+The kernel need not scan every TCB on every tick. Generic selection can search priority levels from a known upper priority. With `configUSE_PORT_OPTIMISED_TASK_SELECTION` enabled, this Cortex-M port uses a ready-priority bitmap and a count-leading-zeros operation. The bitmap implementation supports at most 32 priority levels. Within a priority, list iteration selects a task.
 
-## 2. Creation and implementation
+## 2. A worked schedule
 
-### A task entry function
+The [two-worker example](../README.md#2-creation-and-implementation) uses Fast at priority 2 with a 20 ms period and Slow at priority 1 with a 50 ms period. For this example only, assume both are released at time zero, Fast needs 2 ms of CPU work, Slow needs 5 ms, and interrupt and switch overhead are negligible. Both tasks block until their next scheduled release.
 
-The entry point has the signature `void TaskName(void *argument)`. The kernel passes one pointer when the task first starts. A long-lived task normally repeats a short operation and then waits. A finite task can delete itself after cleanup. Returning through the end of the function is invalid on this port.
+For clarity, this table uses a shared time origin. In the C example each worker initializes `lastWake` on its own first run. If Slow first runs at 2 ms, its next target in that implementation is 52 ms. A shared starting tick is needed to align both schedules exactly as shown.
 
-The function, task instance and handle serve different purposes.
+| Interval | Running | Reason |
+|---|---|---|
+| 0–2 ms | Fast | Both are Ready. Fast has higher priority. |
+| 2–7 ms | Slow | Fast blocks until 20 ms. |
+| 7–20 ms | Idle | Both application tasks are Blocked. Ticks still occur. |
+| 20–22 ms | Fast | Its delay expires. |
+| 22–40 ms | Idle | The next release is at 40 ms. |
+| 40–42 ms | Fast | Fast completes its third job. |
+| 42–50 ms | Idle | Slow is due at 50 ms. |
+| 50–55 ms | Slow | Slow runs while Fast waits until 60 ms. |
 
-| Item | Meaning |
+At 100 ms both are due again. Fast runs first, so Slow's **release time** is 100 ms and its earliest **start time** is 102 ms. A periodic API controls the release schedule. The actual start also depends on competing work.
+
+### What changes when a task becomes Ready mid-job?
+
+Suppose Slow now starts a longer job at 50 ms and needs 15 ms of CPU time. Fast is released at 60 ms.
+
+| Policy | From 50 to 60 ms | At 60 ms | Completion order |
+|---|---|---|---|
+| Preemptive, either slicing setting | Slow completes 10 ms of work. | Fast runs from 60 to 62 ms. | Slow resumes its remaining 5 ms and finishes at 67 ms. |
+| Cooperative, no intervening yield | Slow completes 10 ms of work. | Fast becomes Ready and waits. | Slow finishes and blocks at 65 ms. Fast then runs until 67 ms. |
+
+Both schedules complete the same CPU work by 67 ms. The response time for Fast is 2 ms in one schedule and 7 ms in the other. This is why throughput alone is insufficient for evaluating real-time behavior.
+
+### Equal-priority experiment
+
+Consider two CPU-bound tasks A and B, both at priority 2, with no other task at or above that priority. Assume A starts first and neither task blocks or yields.
+
+| Configuration | Tick interval 0 | Interval 1 | Interval 2 | Interval 3 |
+|---|---|---|---|---|
+| Preemption and time slicing enabled | A | B | A | B |
+| Preemption enabled, time slicing disabled | A | A | A | A |
+| Cooperative | A | A | A | A |
+
+If A calls `taskYIELD()`, B can receive a turn even without tick-based slicing. If B is instead priority 1, A may immediately win again. To let lower priorities run, a high-priority worker should wait for meaningful work.
+
+## 3. Ticks and periodic work
+
+### Why the kernel needs a time base
+
+Timed waits need a common unit. A task can sleep for a duration, wait on a queue with a timeout or aim for regular releases. FreeRTOS represents these intervals in ticks. The usual port uses SysTick to advance kernel time. A different hardware timer can supply the tick if the port is configured accordingly.
+
+The tick also provides time-slicing opportunities and drives timeout handling. The timer service task uses the same time base for software timer expiry. A hardware event can wake a task independently of the next tick.
+
+| `configTICK_RATE_HZ` | One tick | Ticks in 20 ms | Trade-off |
+|---:|---:|---:|---|
+| 100 | 10 ms | 2 | Fewer periodic interrupts, coarser waits |
+| 500 | 2 ms | 10 | Intermediate resolution |
+| 1,000 | 1 ms | 20 | Finer waits, more periodic interrupt work |
+
+A tick rate of 1 kHz means a nominal 1,000 tick events per second. The number of actual task switches can be lower or higher. A high tick rate alone cannot guarantee precise microsecond timing.
+
+### Delay APIs and their time references
+
+| API | What it does |
 |---|---|
-| Function | Instructions that can be shared by several task instances |
-| Task instance | One independently scheduled execution with its own TCB and stack |
-| `TaskHandle_t` | Opaque identifier used to refer to that instance from another API |
-| Task name | Diagnostic label for a debugger or trace. Names need not be unique. |
+| `xTaskGetTickCount()` | Reads the kernel tick count from a task. The ISR variant is `xTaskGetTickCountFromISR()`. |
+| `pdMS_TO_TICKS(ms)` | Converts milliseconds to whole ticks. Check for rounding to zero at low tick rates. |
+| `vTaskDelay(n)` | Waits relative to the tick count at the call. Zero requests a yield. |
+| `xTaskDelayUntil(&lastWake, period)` | Advances a stored release time by one period. It blocks if that next target is still in the future. |
+| `vTaskDelayUntil()` | Older interface without a return value. Some releases implement it as a wrapper. |
 
-### Example — two instances of the same function
+**A one-tick delay waits for the next tick boundary.** At 1 kHz, a call at 7.9 ms can become Ready at the 8 ms boundary, roughly 0.1 ms later. A call just after 7 ms can wait almost 1 ms for that same boundary. Actual execution may start later.
 
-This native FreeRTOS example gives two tasks separate counters and periods. It is a small exercise for the debugger, independent of the recorded Hello World application. It assumes dynamic allocation, at least three priority levels, a 1 kHz tick and `INCLUDE_xTaskDelayUntil = 1`. The starting stack depths are illustrative.
+### Relative delay versus a stable release schedule
+
+Assume a 1 ms tick, a 10 ms target period, 3 ms of work per iteration and no interference. The first release is at 0 ms.
+
+| Loop design | Start 1 | Start 2 | Start 3 | Start 4 |
+|---|---:|---:|---:|---:|
+| Work, then `vTaskDelay(10)` | 0 | 13 | 26 | 39 ms |
+| Work, then `xTaskDelayUntil(&lastWake, 10)` | 0 | 10 | 20 | 30 ms |
+
+The relative delay starts after the work. The periodic call carries the original schedule forward. Initialize `lastWake` once before the loop. Reinitializing it every iteration removes that stable reference.
+
+If the next release is already due, `xTaskDelayUntil()` updates the reference and returns `pdFALSE` without blocking. This means there was no future wait left. Whether an application deadline was missed depends on the separate deadline requirement. A consistently overloaded task can run repeatedly without blocking.
+
+**Wraparound.** With a 32-bit tick count at 1 kHz, the counter wraps about every 49.7 days. The kernel uses active and overflow delayed lists to handle deadlines across that boundary. For a short elapsed interval, unsigned subtraction `(TickType_t)(now - start)` handles one crossing if less than a full counter range has elapsed. A naive `now >= deadline` comparison can fail near the wrap.
+
+**Tickless idle.** With a configured tickless port, long idle periods can suppress periodic interrupts and account for elapsed ticks on wake. An idle CPU need not receive every physical tick interrupt to maintain logical kernel time.
+
+## 4. Scheduler startup
+
+The scheduler is kernel logic. It has no task of its own that must run in every time slice. Generic FreeRTOS code maintains scheduling data. The processor port supplies the exception handlers and register operations.
+
+```mermaid
+flowchart TD
+    A["Application creates tasks"] --> B["vTaskStartScheduler in tasks.c"]
+    B --> C["Create Idle"]
+    C --> D{"Software timers enabled?"}
+    D -->|"Yes"| E["Create timer service task"]
+    D -->|"No"| F{"Required resources ready?"}
+    E --> F
+    F -->|"No"| G["Diagnose allocation or configuration"]
+    F -->|"Yes"| H["xPortStartScheduler in port.c"]
+    H --> I["Set exception priorities and tick source"]
+    I --> J["Start first task using SVC"]
+```
+
+### The three exceptions
+
+| Cortex-M exception | Common FreeRTOS handler | What starts it | Job |
+|---|---|---|---|
+| SVCall / SVC | `vPortSVCHandler()` | The port executes `svc 0` during startup. | Restore the initial context of the first task. |
+| SysTick | `xPortSysTickHandler()` | The periodic hardware timer reaches zero. | Advance kernel time and request scheduling when needed. |
+| PendSV | `xPortPendSVHandler()` | Software sets the PendSV pending bit. | Save the outgoing task, select the next task and restore it. |
+
+These are **core exceptions**. A peripheral interrupt such as `SPI2_IRQHandler` is an external IRQ. A software timer callback executes in the timer service task, independently of the SVCall exception.
+
+### How the first task starts without a previous execution
+
+A new task has never been interrupted, so there is no real saved context yet. During creation, `pxPortInitialiseStack()` prepares a stack image that the restore path can use.
+
+| Initial field | Purpose |
+|---|---|
+| PC | Address of the task entry function |
+| R0 | The task's `void *` parameter |
+| xPSR | Initial processor state with Thumb execution enabled |
+| Task LR | A port-defined return trap for an invalid task return |
+| Handler LR / EXC_RETURN | Selects return to Thread mode using PSP and the appropriate frame type |
+
+The port restores initial register values from the selected TCB. Exception return loads the remaining frame, including PC and R0. Execution begins at the task function with its parameter already in place. Later switches follow the same principle, except the saved PC refers to unfinished work.
+
+**CubeIDE check.** Follow `SVC_Handler`, `PendSV_Handler` and `SysTick_Handler` from the startup vector table to the intended port handlers or wrapper. Check both `FreeRTOSConfig.h` aliases and `stm32f4xx_it.c`. With HAL and FreeRTOS present, verify who owns each time base. The kernel must receive exactly one tick update per intended tick, after initialization.
+
+## 5. The tick interrupt
+
+In the normal periodic path, `xPortSysTickHandler()` protects updates to kernel data and calls `xTaskIncrementTick()`. That function advances time, processes due waits and reports whether a switch should be requested.
+
+```mermaid
+flowchart TD
+    A["SysTick exception"] --> B["Enter protected tick processing"]
+    B --> C{"Scheduler suspended?"}
+    C -->|"Yes"| D["Record a pending tick for later"]
+    C -->|"No"| E["Advance tick count"]
+    E --> F["Move due tasks to ready lists"]
+    F --> G["Check preemption and equal-priority slicing"]
+    D --> H["Run tick hook if enabled"]
+    G --> H
+    H --> I{"Switch requested?"}
+    I -->|"No"| J["Leave tick handler"]
+    I -->|"Yes"| K["Set PendSV pending"]
+    K --> J
+```
+
+1. **Protect the lists.** This port uses `BASEPRI` to mask interrupts that could interfere with kernel updates. More urgent exceptions can still execute.
+2. **Advance or defer time.** Normally the kernel increments `xTickCount`. If scheduling is suspended, it accumulates pending ticks for processing on resume.
+3. **Check wake times.** The delayed list is ordered. `xNextTaskUnblockTime` helps the kernel skip list work when no delay is due. It can release several tasks on one tick.
+4. **Decide whether to request a switch.** A newly Ready higher-priority task or equal-priority time slicing can require a switch. A tick hook runs if configured.
+5. **Leave the ISR.** A nonzero result causes the port to set `PENDSVSET` in the System Control Block's interrupt control and state register (`SCB->ICSR`). Interrupt masking is lifted. PendSV runs when exception priorities permit.
+
+A zero return means this tick did not request a switch. Another interrupt could independently request one. The trace's **ISR Exit** event is what confirms which task actually resumed.
+
+### Switching between ticks
+
+An SPI transfer can finish halfway through a tick. The interrupt can make a waiting worker Ready and request PendSV immediately. The application need not poll the flag for the remainder of that tick.
+
+```mermaid
+sequenceDiagram
+    participant L as Lower-priority task
+    participant I as SPI interrupt
+    participant P as PendSV
+    participant H as SPI worker
+    L->>I: Transfer completes
+    I->>I: Service device and notify worker
+    alt Higher-priority worker unblocked
+        I->>P: Request switch on ISR exit
+        P->>H: Restore worker context
+    else No switch requested
+        I->>L: Resume interrupted task
+    end
+```
+
+The illustrative ISR below assumes a valid worker handle, direct task notifications enabled and an interrupt priority permitted to call FreeRTOS. It shows the notification portion **after** the driver services and acknowledges the hardware event.
 
 ```c
-#include <stdint.h>
 #include "FreeRTOS.h"
 #include "task.h"
 
-typedef struct
+static void NotifyWorkerFromISR(TaskHandle_t worker)
 {
-    TickType_t period;
-    volatile uint32_t runs;  /* Visible in the debugger */
-} Worker;
-
-static Worker fast = { pdMS_TO_TICKS(20U), 0U };
-static Worker slow = { pdMS_TO_TICKS(50U), 0U };
-static TaskHandle_t fastHandle;
-static TaskHandle_t slowHandle;
-
-static void CountTask(void *argument)
-{
-    Worker *self = (Worker *)argument;
-    TickType_t lastWake = xTaskGetTickCount();
-
-    for (;;)
-    {
-        ++self->runs;
-        (void)xTaskDelayUntil(&lastWake, self->period);
-    }
-}
-
-/* Called once after board initialization, before starting the scheduler. */
-int StartDemo(void)
-{
-    if (xTaskCreate(CountTask, "Fast", 256U, &fast, 2U,
-                    &fastHandle) != pdPASS)
-    {
-        return -1;
-    }
-
-    if (xTaskCreate(CountTask, "Slow", 256U, &slow, 1U,
-                    &slowHandle) != pdPASS)
-    {
-        return -2;
-    }
-
-    vTaskStartScheduler();
-    return -3;  /* Unexpected return on this target */
+    BaseType_t wakeHigher = pdFALSE;
+    vTaskNotifyGiveFromISR(worker, &wakeHigher);
+    portYIELD_FROM_ISR(wakeHigher);
 }
 ```
 
-The first increment occurs when each task first runs. Later increments follow each task's own period. With light CPU load, the fast counter should grow about 2.5 times as quickly as the slow counter over a long window. The ratio comes from the periods. Raising priority alone would not produce it.
+The task can wait with `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)`. This is an example for the SPI project, separate from the Hello World recording. A production driver must establish who owns the transaction and buffers and how errors are reported.
 
-The two `lastWake` variables belong to different executions. The `fast` and `slow` objects have static storage duration, so the pointers remain valid. `volatile` makes the counters convenient to inspect. It provides no mutual exclusion or inter-task synchronization.
+### Two priority numbering systems
 
-Treat a negative return as an initialization failure. If the second creation fails, the first task still exists. The example assumes startup stops on failure. A retry path must account for already-created objects.
+| Setting | More urgent or preferred | Example |
+|---|---|---|
+| Native FreeRTOS task priority | Larger number | Task priority 3 takes precedence over 1. |
+| Cortex-M NVIC interrupt priority | Smaller numeric preemption priority | IRQ priority 2 can preempt IRQ priority 6 under compatible grouping. |
 
-### Reading the six arguments of xTaskCreate
+For example, with four implemented priority bits, all used for preemption, and a **logical** maximum syscall interrupt priority of 5, configurable peripheral IRQs at logical priorities **5–15** may use appropriate ISR-safe APIs. Priorities **0–4** must stay outside the FreeRTOS API. The actual threshold comes from the project configuration.
 
-| Position | Example | Meaning |
-|---:|---|---|
-| 1 | `CountTask` | Entry function pointer, passed without calling the function |
-| 2 | `"Fast"` | Name copied into the TCB, subject to `configMAX_TASK_NAME_LEN` including the terminator |
-| 3 | `256U` | Number of `StackType_t` elements reserved for the task |
-| 4 | `&fast` | Pointer value passed to the task. The pointed-to object is not copied. |
-| 5 | `2U` | Initial task priority, valid from 0 through `configMAX_PRIORITIES - 1` |
-| 6 | `&fastHandle` | Location where the kernel writes a handle. Pass `NULL` if the handle is unnecessary. |
+CMSIS `NVIC_SetPriority()` takes the unshifted logical number. With four bits, logical 5 corresponds to the encoded value `0x50` used by `BASEPRI`. Check the local definitions of `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` when present and `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Mixing logical and shifted values is a common source of assertion failures.
 
-`xTaskCreate()` returns `pdPASS` on success. A dynamic allocation failure normally returns `errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`. Check the return value before using the handle.
+The standard port assigns SysTick and PendSV the lowest configurable urgency. PendSV can therefore wait for higher-urgency handlers to finish before changing the task context.
 
-### What creation changes inside the kernel
+## 6. Context switching on Cortex-M4F
+
+A context switch must preserve enough information to continue at the correct instruction with the correct register values and call stack. Copying the entire stack on each switch would waste time. FreeRTOS leaves each stack in RAM and saves the address from which the port can restore it.
+
+### Which stack is active?
+
+| Execution | Mode | Stack used |
+|---|---|---|
+| Reset and early startup | Thread | Main Stack Pointer (MSP) in a typical STM32 startup |
+| Application task, Idle or Tmr Svc | Thread | Process Stack Pointer (PSP) for the selected task |
+| SysTick, PendSV, SVC or a peripheral IRQ | Handler | MSP for the handler's own calls and local storage |
+| An exception interrupts another handler | Handler | The interrupted handler's frame goes on MSP |
+
+**The first exception frame belongs to the interrupted context.** If SysTick interrupts Task A while it runs on PSP, the processor stacks Task A's frame on **PSP**. The handler then executes using **MSP**. Both stacks therefore need space, even when handlers have no local variables.
+
+### Registers involved
+
+| Register | Role during a switch |
+|---|---|
+| R0–R3 | Arguments, results and temporary values. The hardware frame preserves them. R0 initially carries the task argument. |
+| R4–R11 | Registers the compiler can use across function calls. PendSV explicitly preserves them for each task. |
+| R12 | Scratch register saved by hardware |
+| R13 / SP | The active stack pointer. Thread mode can select PSP or MSP via `CONTROL.SPSEL`. Handler mode uses MSP. |
+| R14 / LR | The interrupted task's link register is saved in the hardware frame. In the exception handler, LR carries an exception-return code. |
+| R15 / PC | Address from which the task will continue after exception return |
+| xPSR | Combined processor status, including condition flags and Thumb state |
+| BASEPRI | Threshold used by the port to protect kernel operations from eligible interrupt priorities |
+| S0–S31 and FPSCR | Floating-point data and status when an FP context is active |
+
+### Task A is interrupted and Task B becomes Ready
+
+Suppose Task A is executing a calculation when the delay of higher-priority Task B expires. Preemption is enabled.
 
 ```mermaid
-flowchart TD
-    A["Create a task"] --> B{"Who supplies storage?"}
-    B -->|"xTaskCreate"| C["Allocate TCB and stack"]
-    B -->|"xTaskCreateStatic"| D["Use caller-owned buffers"]
-    C --> E{"Allocation successful?"}
-    E -->|"No"| F["Report failure"]
-    E -->|"Yes"| G["Initialize TCB and initial stack frame"]
-    D --> G
-    G --> H["Insert into the priority ready list"]
-    H --> I{"Scheduler already running?"}
-    I -->|"No"| J["Wait for scheduler startup"]
-    I -->|"Yes"| K["Eligible for selection immediately"]
+sequenceDiagram
+    participant A as Task A
+    participant S as SysTick
+    participant P as PendSV
+    participant K as Kernel
+    participant B as Task B
+    A->>S: Hardware stacks A's exception frame on PSP
+    S->>K: Advance time and check delays
+    K-->>S: B is Ready and a switch is needed
+    S->>P: Pend a switch and finish the ISR
+    P->>P: Save A's remaining registers and stack address
+    P->>K: Call vTaskSwitchContext
+    K-->>P: The current TCB now points to B
+    P->>P: Restore B's software frame and load PSP
+    P->>B: Exception return restores B's hardware frame
 ```
 
-1. The creation API obtains the memory for the task.
-2. `prvInitialiseNewTask()` prepares the name, priority, list entries and stack boundaries. The port builds the first saved context through `pxPortInitialiseStack()`.
-3. `prvAddNewTaskToReadyList()` links the TCB into the ready list for its priority.
-4. Before scheduler startup, the task cannot run. With preemption enabled on a running system, a newly created higher-priority task can execute **before the creator reaches the next statement**.
+1. **Hardware saves the interrupted thread.** The basic frame contains R0–R3, R12, the task's LR, PC and xPSR. The core performs this step even if execution will return to A.
+2. **SysTick requests a switch.** B's delay expires. The tick handler sets PendSV pending. If PendSV is the next eligible exception, the core can *tail-chain* directly to it, keeping A's hardware frame in place.
+3. **PendSV finishes saving A.** The handler reads PSP into a working register. It saves any required high floating-point registers, then R4–R11 and the handler's LR. It writes the resulting address into `pxCurrentTCB->pxTopOfStack`. At this point the current TCB still belongs to A.
+4. **The kernel selects B.** The port raises the interrupt mask around `vTaskSwitchContext()`. The scheduler selects from the highest runnable priority and updates `pxCurrentTCB`. The port removes the mask.
+5. **PendSV restores B.** The handler loads the saved pointer from B's TCB, restores R4–R11 and B's exception-return value, restores any required high FP registers, then writes PSP so it points at B's hardware frame.
+6. **Hardware resumes B.** Branching to the exception-return value causes the processor to restore the remaining frame. The restored PC decides where B continues. When A is selected later, the same sequence restores A's unfinished calculation.
 
-This last point affects initialization order. A queue, peripheral handle or parameter object used by the new task must be ready before the task can first access it.
+### Why LR appears twice
 
-### Static creation
+While a task is running, LR often holds a normal function return address. Hardware saves that value on exception entry. The handler then receives a special value in its own LR called **EXC_RETURN**. The port must preserve this second value too, because it describes how to leave the exception for this particular task.
 
-The alternative below replaces the dynamic creation of Fast. In the startup path, store the returned handle in `fastHandle` and check it against `NULL` before continuing. It requires `configSUPPORT_STATIC_ALLOCATION = 1`. The task entry and parameter are the same.
+For a basic frame, `0xFFFFFFFD` requests return to Thread mode using PSP. The CPU interprets that value when the handler executes `BX LR`. The task resumes at the **PC in its hardware frame**.
+
+### A stack address example
+
+Assume A's PSP was `0x20002000` at the instant of interruption, the stack grows toward lower addresses, all words are 4 bytes and there is no FP frame or alignment padding.
+
+| Stage | Calculation | Address |
+|---|---|---|
+| Before exception entry | Original PSP | `0x20002000` |
+| Hardware saves 8 words | Subtract 32 bytes | `0x20001FE0` |
+| PendSV saves 9 more words | Subtract another 36 bytes from the working pointer | `0x20001FBC` |
+| TCB records A's saved address | Store the final pointer in `pxTopOfStack` | `0x20001FBC` |
+
+The saved stack has the following order from low to high addresses.
+
+| Addresses | Contents | Saved by |
+|---|---|---|
+| `0x20001FBC` – `0x20001FD8` | R4 through R11 | Port |
+| `0x20001FDC` | EXC_RETURN | Port |
+| `0x20001FE0` – `0x20001FEC` | R0 through R3 | Hardware |
+| `0x20001FF0` – `0x20001FFC` | R12, task LR, PC, xPSR | Hardware |
+
+Restoring A consumes those 17 words in reverse stages. **68 bytes is the saved integer context in this example.** It excludes local variables, function calls, alignment and floating-point use. A task stack sized to 68 bytes would have no room for useful work.
+
+### Floating-point context
+
+On the Cortex-M4F, bit 4 of EXC_RETURN indicates the frame type. A cleared bit denotes an extended frame. Hardware can reserve space for S0–S15, FPSCR and one reserved word. With lazy stacking enabled, hardware can defer writing the FP values until needed. The FreeRTOS port conditionally saves S16–S31.
+
+An extended save can therefore add `(18 + 16) × 4 = 136 bytes` to the basic example, for **204 bytes** before alignment and application stack use. A task that calls a floating-point library may need more margin than an integer-only test suggests.
+
+## 7. SysTick and the cycle counter
+
+The hardware timer, the software tick count and the timestamp source answer different questions.
+
+| Counter | What changes it? | Typical use |
+|---|---|---|
+| `SysTick->VAL` | A 24-bit hardware counter counts down and reloads. | Generate a periodic exception. |
+| Kernel tick count | FreeRTOS accounts for elapsed ticks. | Specify task delays, queue timeouts and software timer periods. |
+| `DWT->CYCCNT` | When enabled, a 32-bit counter counts processor cycles. | Measure short intervals or timestamp trace events with finer resolution. |
+
+### Configuring the tick period
+
+SysTick has three registers of immediate interest. `LOAD` sets the reload value, `VAL` exposes the current count, and `CTRL` controls the timer, clock selection and interrupt generation.
+
+For an exact integer clock division, **reload = SysTick input frequency / tick rate − 1**. The counter includes zero in the period. With an illustrative 80 MHz SysTick input and a 1 kHz tick, one interval is 80,000 clock cycles, so `LOAD = 79,999`.
+
+The reload value must fit in 24 bits. If the division is inexact, the achieved frequency depends on the integer reload. Check the actual clock tree, `configCPU_CLOCK_HZ`, any port-specific `configSYSTICK_CLOCK_HZ` override and the selected SysTick source. An incorrect input frequency scales every time-based wait.
+
+### Measuring a short interval
+
+With the Data Watchpoint and Trace (DWT) counter enabled, subtract two readings as unsigned 32-bit values. For an elapsed interval shorter than one full wrap, this works even if the counter crossed zero.
 
 ```c
-static StaticTask_t fastTCB;
-static StackType_t fastStack[256];
+#include <stdint.h>
 
-static TaskHandle_t CreateFastStatic(void)
+/* The caller reads DWT->CYCCNT before and after the region of interest. */
+static uint32_t ElapsedCycles(uint32_t start, uint32_t end)
 {
-    return xTaskCreateStatic(CountTask, "Fast", 256U, &fast, 2U,
-                             fastStack, &fastTCB);
+    return end - start;
 }
 ```
 
-The return value is the handle itself, or `NULL` on failure. Both buffers must remain valid while the kernel can still reference the task. A local array inside a helper that returns would leave the kernel with a dangling pointer.
+At an illustrative 80 MHz core clock, 4,000 elapsed cycles correspond to `4000 / 80000000 = 50 µs`. The counter wraps after approximately 53.69 seconds at that frequency. A 1 ms tick would be too coarse to resolve that 50 µs interval.
 
-Allocation method and scheduling policy are independent. A statically created task can block, preempt another task or change priority just like a dynamically created task.
+If the counter appears frozen, check the trace enable bit in `CoreDebug->DEMCR` (`TRCENA`), the cycle count enable bit in `DWT->CTRL` (`CYCCNTENA`) and whether the value advances while the core runs. Avoid resetting a counter that SystemView already uses. Debug halts and sleep can affect the relationship between cycle count and wall time.
 
-## 3. TCB and stack
+**Elapsed cycles include interference.** If a task is preempted between the two reads, the difference includes cycles spent in interrupts and other tasks. A trace can separate those intervals. For SystemView, the configured timestamp frequency must match the actual source, including any right shift or divider applied to the counter.
 
-### What the TCB remembers
+## 8. Single-shot tracing in SystemView
 
-A TCB is the kernel's record for one task. The exact layout depends on the kernel release, port and configuration. Application code should use the public APIs instead of accessing internal fields.
+### What the experiment recorded
 
-| Typical field | Role |
+The STM32F446RE ran a FreeRTOS Hello World application with two tasks named `task-1` and `task-2`. Each logged a message. SEGGER SystemView recorded a **single shot** that could be inspected after execution. The question was whether alternating messages meant that SysTick had switched the tasks.
+
+A log line proves that a task reached a logging call. It leaves out the time before the call, any intervening interrupts, and what caused the next task to run. The timeline and event list supply that missing context.
+
+![SystemView showing task-2 running on both sides of a SysTick interrupt, with the event list and terminal above](assets/systemview-single-shot.webp)
+
+*STM32F446RE Hello World application, Core 0. The SystemView 4.12a title bar identifies the recording as `003.SVdat`. The analysis below uses the visible portion of the capture.*
+
+### How single-shot recording works
+
+FreeRTOS trace hooks report events such as a task starting to run. SystemView encodes each event with timing information into a RAM buffer on the target. The desktop viewer reconstructs the timeline from that data. Recording mode determines how the buffer is used.
+
+| Mode | Buffer behavior | Useful for |
+|---|---|---|
+| Single shot, used here | Record a bounded interval on target, then retrieve it for inspection. | Startup or a short, repeatable scheduling experiment |
+| Continuous | A host drains the buffer during execution. Sustainable transfer rate matters. | Longer observation periods |
+| Post-mortem | New events overwrite older ones in a circular buffer. | The final events before a failure |
+
+### Reproducing a single shot
+
+The precise integration files depend on the SystemView package and FreeRTOS version. The following procedure describes the target-buffer approach.
+
+1. **Enable the events.** Include the SEGGER SystemView recorder, the matching FreeRTOS trace integration and RTT support. Check that kernel trace hooks are active in the build. Terminal output alone cannot reconstruct the task timeline.
+2. **Set the time base.** Configure the core and timestamp frequencies. For a DWT source, check the cycle counter and any timestamp scaling. A mismatch makes all durations appear too long or too short.
+3. **Reserve a recording buffer.** Choose `SEGGER_SYSVIEW_RTT_BUFFER_SIZE` within the RAM budget. Frequent log messages shorten the capture window. A 16 KiB buffer at an illustrative 80 KiB/s records roughly 0.2 s.
+4. **Start the target recorder.** Initialize the supplied target configuration, commonly through `SEGGER_SYSVIEW_Conf()`. Start recording with `SEGGER_SYSVIEW_Start()` if initialization has not already done so. Starting before task creation helps capture task names and startup events.
+5. **Run the experiment.** Allow both tasks to execute and stop with `SEGGER_SYSVIEW_Stop()` at a known point, or capture until the buffer fills. Preserve the buffer before resetting the MCU.
+6. **Retrieve the recording.** With a supported probe, use **Target → Read Recorded Data**. A debugger can also export the recorded region as a binary `.SVDat` file for offline viewing.
+7. **Check completeness.** Inspect overflow warnings and missing task metadata before calculating durations. Compare repeated captures with the same build and tracing settings.
+
+For manual extraction, identify the SystemView RTT **up** channel in the actual build. A common configuration uses `_SEGGER_RTT.aUp[1].pBuffer` for the data address. If the single shot began with an empty buffer at offset zero, never wrapped and had no concurrent reader, `_SEGGER_RTT.aUp[1].WrOff` gives the used length in bytes. Export the data at the pointed-to address. The pointer variable itself only holds an address. Channel numbers and wrap handling can differ across configurations.
+
+### Reading the captured timeline
+
+| View | What to inspect |
 |---|---|
-| `pxTopOfStack` | Saved stack pointer used to restore a switched-out task. It is the first field for this port. |
-| `pxStack` | Address of the stack allocation |
-| `uxPriority` | Effective scheduling priority |
-| `uxBasePriority` | Original priority used by mutex priority inheritance when configured |
-| `xStateListItem` | Links the task into a ready, delayed or other state list |
-| `xEventListItem` | Links the task to an event wait list when required |
-| `pcTaskName` | Diagnostic name |
+| Core 0 | The sequence of active execution contexts on the single core |
+| SysTick, red | The time spent in the tick interrupt |
+| task-1, blue and task-2, green | Intervals during which each application task executed |
+| Scheduler | Scheduling activity exposed by the trace integration |
+| Tmr Svc and Idle | Time attributed to the kernel tasks, if they run in this window |
+| Events list | Exact event order, context, return values and timings |
+| Terminal | Which task reached a particular logging statement |
 
-A task can wait for a queue item with a 20-tick timeout. The event list lets a sender locate a waiting receiver. The delayed list lets the tick logic find the same receiver when its timeout expires. The first event to complete the wait determines how it becomes Ready.
+An empty lane in this short window cannot establish that a task never ran during the full recording. The unnamed `Task0x10000BC0` entry also needs task metadata before it can be identified.
 
-### What lives on a task stack
+### Event-by-event analysis
 
-The stack can hold call frames, spilled registers, automatic variables and saved exception context. The compiler may keep some variables in registers. Code normally remains in Flash. A function-local `static` variable is shared by every task calling that function.
+The event list displays seconds. The table converts the timestamps to milliseconds while preserving the displayed precision.
 
-```mermaid
-flowchart TD
-    A["Ready list at priority 2"] --> B["Fast TCB"]
-    C["Ready list at priority 1"] --> D["Slow TCB"]
-    B -->|"Saved top"| E["Fast private stack"]
-    D -->|"Saved top"| F["Slow private stack"]
-    E -->|"Saved PC"| G["CountTask code in Flash"]
-    F -->|"Saved PC"| G
-    E -.->|"Initial R0"| H["fast in SRAM"]
-    F -.->|"Initial R0"| I["slow in SRAM"]
-```
+| Event | Time (ms) | Context | Observation |
+|---:|---:|---|---|
+| 184 | 9.320800 | SysTick | Enters `xTaskIncrementTick()`. |
+| 185 | 9.344000 | SysTick | The function returns **0** after **23.200 µs**. |
+| 186 | 9.361680 | SysTick | ISR Exit explicitly reports **Returns to task-2**. |
+| 187 | 9.551800 | task-2 | Logs `HELLO FROM TASK 2`. |
+| 188 | 9.583560 | task-1 | A Task Run event begins a **259.640 µs** interval. |
+| 189 | 9.811800 | task-1 | Logs `HELLO FROM TASK 1`. |
+| 190 | 9.843200 | task-2 | A Task Run event begins a **251.480 µs** interval. |
+| 191 | 10.062920 | task-2 | Logs `HELLO FROM TASK 2`. |
+| 192 | 10.094680 | task-1 | Execution returns to task-1. |
 
-This snapshot shows both stacks before the tasks run. The port places the parameter pointer in the initial R0 slot and the function address in the PC slot. Once execution begins, the compiler can reuse R0 and move the pointer elsewhere.
+**The important pair is events 185 and 186.** The tick update returned zero, so that call did not request a context switch. The ISR exit confirms that task-2 resumed. Event 188 records task-1 starting later. The recorded interrupt and the later change of task are separate events.
 
-While a task runs, the Cortex-M **Process Stack Pointer (PSP)** tracks its live stack. When PendSV switches it out, the port stores the updated stack address in its TCB. A debugger reading the TCB of a currently running task may therefore see an older saved address.
+### Three timing checks
 
-## 4. States and kernel lists
-
-| State | Eligible for CPU time? | Example |
+| Measurement | Calculation using the event times | Interpretation |
 |---|---|---|
-| Running | Executing now | Fast increments its counter |
-| Ready | Yes | Slow can run but Fast is executing |
-| Blocked | No, until the event or timeout | A task waits for its next release or for a notification |
-| Suspended | No, until explicitly resumed | A diagnostic task has been suspended for maintenance |
+| Time inside the tick update | `(9.344000 − 9.320800) × 1000 = 23.200 µs` | The function occupies part of the 59.6 µs SysTick band. Adding the two durations would double-count that part. |
+| From ISR exit until task-1 runs | `(9.583560 − 9.361680) × 1000 = 221.880 µs` | The green task-2 segment continues after the interrupt. |
+| task-1 run interval | `(9.843200 − 9.583560) × 1000 = 259.640 µs` | This matches the duration reported for event 188. |
 
-```mermaid
-stateDiagram-v2
-    [*] --> Ready : Creation succeeds
-    Ready --> Running : Selected
-    Running --> Ready : Preempted or rotated
-    Running --> Blocked : Wait for time or event
-    Blocked --> Ready : Wait completes
-    Running --> Suspended : Suspend self
-    Ready --> Suspended : External suspend
-    Blocked --> Suspended : External suspend
-    Suspended --> Ready : Resume
-    Running --> [*] : Delete self
-```
+The event timestamps describe the **instrumented application**. Trace hooks, logging, clock settings and the build affect the numbers. The 59.6 µs band measures a recorded SysTick interval. It cannot be used as the cost of switching from task-2 to task-1.
 
-The terminal arrow shows self-deletion. Another task can also request deletion. During deferred cleanup the kernel can report `eDeleted`, but a deleted task can never resume. Discard stale handles immediately because cleanup can invalidate them.
+### What would explain the later switch?
 
-**A Ready task may still have to wait for the CPU.** A high-priority task that continuously polls a GPIO remains eligible. A lower-priority logger may never run, even when the input is unchanged. Waiting on a notification allows other tasks to run until an event arrives.
+The screenshot establishes execution order. It leaves the cause of event 188 open. Alternating messages alone cannot establish equal priorities, time slicing or the exact tick rate.
 
-### How the kernel finds runnable tasks
-
-FreeRTOS maintains `pxReadyTasksLists[]`, indexed by priority. Conceptually, each list contains task references. Internally, each list item points back to its TCB. In this single-core implementation, the running task normally remains linked in its ready list. `pxCurrentTCB` identifies the selected task.
-
-| Priority | Before Fast delays | After Fast delays |
-|---:|---|---|
-| 2 | Fast, running | Empty |
-| 1 | Slow, ready | Slow, running |
-| 0 | Idle, ready | Idle, ready |
-
-This snapshot assumes no other runnable tasks. When Fast calls its delay API, the kernel moves its state item to an ordered delayed list. Once Fast is due, the kernel places it back on the priority-2 ready list. The scheduler decides when it runs.
-
-An indefinite wait on an event can use the internal suspended list in some configurations. It is still logically a wait for an event. An internal list name alone is insufficient to diagnose a suspension.
-
-### APIs for inspecting and changing a task
-
-| Native API | Purpose | Important detail |
-|---|---|---|
-| `eTaskGetState(handle)` | Inspect the current state | A snapshot can become stale immediately. It is unsuitable as a synchronization mechanism. |
-| `uxTaskPriorityGet(handle)` | Read the effective priority | `NULL` selects the calling task. |
-| `vTaskPrioritySet(handle, p)` | Change a task's priority | A change can cause an immediate reschedule. |
-| `vTaskSuspend(handle)` | Remove a task from scheduling | `NULL` suspends the caller. Suspensions do not stack. |
-| `vTaskResume(handle)` | Make an explicitly suspended task Ready | A resume issued before suspension is not saved for later. Use an event primitive for asynchronous signals. |
-| `vTaskSuspendAll()` and `xTaskResumeAll()` | Temporarily defer scheduling | Interrupts can still run. Never block while the scheduler is suspended. |
-
-Some APIs require the corresponding `INCLUDE_...` macro in `FreeRTOSConfig.h`. The guards around the definition in the local `tasks.c` identify the exact switch for that release.
-
-## 5. Memory sizing
-
-### Where the bytes come from
-
-In a typical bare-metal STM32 build without MPU isolation, kernel and application code share one address space. “Kernel memory” describes ownership. The linker places each object in Flash or RAM according to the linker script. There is no fixed-size kernel partition or universal API for resizing global memory.
-
-| Storage | Typical contents | How its size is selected or inspected |
-|---|---|---|
-| Flash | Code, constant tables, initial values copied into RAM | Linker script and build map |
-| `.data` in RAM | Initialized writable globals and static objects | Object definitions, `sizeof` and the linker map |
-| `.bss` in RAM | Zero-initialized globals, kernel lists, static stacks, often the heap array | Object definitions, configuration and the linker map |
-| FreeRTOS heap | Dynamically allocated TCBs, stacks, queues and other objects | Allocator-specific settings and heap APIs |
-| Task stack | A single task's calls and saved state | Creation depth and stack high-water mark |
-| Main stack | Startup code and exception-handler calls on MSP | Linker configuration, worst-case interrupt nesting and stack measurement |
-| C library heap | Library `malloc()` allocations in a common STM32 build | C runtime allocator, linker script and `_sbrk` implementation |
-
-With the default `heap_4.c` arrangement, the kernel reserves an array called `ucHeap[]`. The linker commonly includes that array in `.bss`. Dynamic task stacks and TCBs then occupy parts of this array.
-
-**Avoid counting the same RAM twice.** If the build map already contains a 16 KiB `ucHeap`, creating two dynamic tasks consumes space inside that reservation. Adding 16 KiB again to the reported `.bss` would overstate RAM use. A static stack outside the array is a separate allocation.
-
-### Which setting controls each size?
-
-| Setting | Unit | Effect |
-|---|---|---|
-| `configTOTAL_HEAP_SIZE` | Bytes | Size of the pool for allocators such as `heap_4.c` |
-| Third argument of `xTaskCreate()` | Stack elements | Requested stack capacity for one task |
-| `configMINIMAL_STACK_SIZE` | Stack elements | Idle stack depth in the usual dynamic setup. Size other tasks according to their own call paths. |
-| `configTIMER_TASK_STACK_DEPTH` | Stack elements | Stack of the timer service task, including its callbacks |
-| `configMAX_TASK_NAME_LEN` | Characters | Space reserved for each task name, including the terminator |
-| `configMAX_PRIORITIES` | Priority levels | Number of ready-list levels, affecting static kernel RAM |
-| `configSUPPORT_DYNAMIC_ALLOCATION` / `configSUPPORT_STATIC_ALLOCATION` | 0 or 1 | Enable kernel allocation, caller-supplied storage, or both |
-
-The allocator matters. `heap_1` never frees memory. `heap_2` frees blocks without coalescing adjacent ones. `heap_3` wraps the C library allocator. `heap_4` merges adjacent free blocks. `heap_5` supports multiple RAM regions supplied through `vPortDefineHeapRegions()` before the first allocation. Changing the CubeIDE linker setting `_Min_Heap_Size` alone does not resize a normal `heap_4` pool.
-
-### Static storage for kernel tasks
-
-Enabling static task creation also raises a startup question. Who supplies the buffers for Idle and, when enabled, the timer service task? Depending on the FreeRTOS version and configuration, the application supplies them through `vApplicationGetIdleTaskMemory()` and `vApplicationGetTimerTaskMemory()`, or the kernel supplies them when `configKERNEL_PROVIDED_STATIC_MEMORY` is supported and enabled. These buffers must persist. Check the prototypes in the local headers if a build reports an undefined reference to either callback.
-
-### Worked stack budget
-
-The native GCC Cortex-M4F port uses 32-bit `StackType_t` elements. A depth of `256` therefore reserves **1,024 bytes**. CMSIS-RTOS2 uses **bytes** in `osThreadAttr_t.stack_size`. Equivalent capacities would be `256` in the native API and `1024` in that CMSIS attribute.
-
-| Example task | Depth in elements | Stack bytes |
-|---|---:|---:|
-| Fast | 256 | 1,024 |
-| Slow | 256 | 1,024 |
-| Idle | 128 | 512 |
-| Timer service, if enabled | 256 | 1,024 |
-| **Total stack storage** | **896** | **3,584** |
-
-If all four are dynamically allocated from a 16,384-byte pool, subtracting the stack sizes leaves 12,800 bytes **before** charging for four TCBs, allocator headers, alignment, the timer queue and any other dynamic objects. The actual free heap will be smaller. Task stack usage can increase at runtime without changing the free heap because the full stack was already reserved.
-
-### Measuring memory on the running target
-
-| Question | Measurement | Interpretation |
-|---|---|---|
-| How much of this stack has remained unused? | `uxTaskGetStackHighWaterMark(handle)` or `uxTaskGetStackHighWaterMark2(handle)` | Smallest observed unused area in stack elements. Multiply by `sizeof(StackType_t)` for bytes. |
-| How much heap is free now? | `xPortGetFreeHeapSize()` | Total currently available pool bytes for supported allocators |
-| How close did the heap come to exhaustion? | `xPortGetMinimumEverFreeHeapSize()` | Lowest recorded free-byte count since initialization |
-| Will a large allocation fit? | `vPortGetHeapStats(&stats)` with `HeapStats_t` | Compare the largest free block with the request, allowing for alignment and metadata. |
-| How much space does one global consume? | `sizeof(object)` and the linker map | An array measured in its defining scope gives its full size. A pointer gives only its own size. |
-| How large is the task record? | `sizeof(StaticTask_t)` in a compatible static build | Size of the public storage type for this configuration, excluding the stack and allocator overhead |
-
-For a 256-element stack, a high-water mark of 42 suggests **168 unused bytes** and roughly **856 bytes touched** at the observed peak. This measurement scans a fill pattern. Untouched local arrays and untested execution paths can make the margin appear safer than it is.
-
-Measure after the deepest call paths, error handling, formatted output and any floating-point work. Check the MSP separately. Enable `configCHECK_FOR_STACK_OVERFLOW` and implement `vApplicationStackOverflowHook()` during development. Use `configUSE_MALLOC_FAILED_HOOK` and `vApplicationMallocFailedHook()` to catch failed allocations. These hooks aid diagnosis and cannot guarantee detection of every memory error.
-
-## 6. Deletion and cleanup
-
-With `INCLUDE_vTaskDelete = 1`, `vTaskDelete(NULL)` deletes the caller. Passing a valid handle deletes that specific task. Removing a task from scheduling and reclaiming its storage can happen at different times.
-
-| Case | What happens on a single core |
+| Hypothesis | Evidence to look for in a longer trace or the build |
 |---|---|
-| Task deletes itself | Its stack is still in use. The kernel defers cleanup until Idle can safely reclaim its dynamically allocated storage. |
-| Another task deletes a non-running task | The kernel can normally reclaim the dynamically allocated TCB and stack during the delete call. |
-| Caller supplied the stack and TCB | The buffers remain application-owned. Do not reuse them until kernel cleanup is complete. |
-| Task owns a driver, buffer or mutex | The application must arrange shutdown, release locks and free its own resources. Deletion cannot infer ownership. |
+| A voluntary yield | A yield call or a user marker before the next task starts |
+| A blocking call | A delay, queue wait or notification wait by the outgoing task |
+| Preemption | An event makes a higher-priority task Ready before the change |
+| Tick-based time slicing | Both tasks are Ready at equal priority, slicing is enabled, and a tick requests the switch |
 
-A safe shutdown asks a worker to finish its transfer, release the peripheral, report completion and then stop. A stale handle must never be used after deletion. In particular, passing an accidentally cleared handle to `vTaskDelete()` deletes the caller.
+A useful follow-up capture would mark the points immediately before and after a known delay or yield. Comparing those markers with ISR exits and Task Run events makes it possible to test one explanation at a time.
 
-**Diagnostic example.** A program repeatedly creates a temporary worker that deletes itself. Heap space steadily falls although every worker has “finished.” Check whether a high-priority loop prevents Idle from running and whether the selected allocator supports freeing memory. For recurring work, a persistent task that waits between requests is often simpler.
+## 9. Debugging and revision
 
-## 7. Kernel tasks and hooks
+### Diagnostic checklist
 
-### Idle task
-
-Scheduler startup creates Idle at `tskIDLE_PRIORITY` (0). It gives the scheduler a runnable task when all higher-priority work is blocked. It also processes deferred task deletion. Application tasks can share priority 0. `configIDLE_SHOULD_YIELD` affects how Idle yields to peers in a preemptive setup.
-
-An optional idle hook runs in the **Idle task's context**, using its stack. With `configUSE_IDLE_HOOK = 1`, the following hook counts passes through Idle.
-
-```c
-static volatile uint32_t idlePasses;
-
-void vApplicationIdleHook(void)
-{
-    ++idlePasses;
-}
-```
-
-The hook must return promptly and must never block. Avoid delays, waits for locks, blocking output and lengthy polling. The counter measures passes through Idle. Its value depends on compiler optimization and instrumentation, so it cannot directly report CPU utilization.
-
-### Timer service task
-
-When `configUSE_TIMERS = 1`, the kernel creates a task commonly labelled **Tmr Svc**. It sleeps while waiting for a timer command or the next expiry. When ready, it competes for CPU time at `configTIMER_TASK_PRIORITY`. The timer command queue length is set by `configTIMER_QUEUE_LENGTH`.
-
-All software timer callbacks share this task and its stack. If one callback spends 20 ms waiting for an SPI transfer, other callbacks can run late. A short callback can notify a worker task to handle the transfer. A successful timer-start request confirms that the command was queued. The timer service task may still need to process it.
-
-| Execution context | Runs when | Suitable work |
+| Symptom | First check | Why it matters |
 |---|---|---|
-| Idle hook | Idle gets CPU time | Short housekeeping or an observation counter |
-| Tick hook, if enabled | The kernel invokes `vApplicationTickHook()` from the tick interrupt | Very short, ISR-safe operations |
-| Software timer callback | Tmr Svc processes an expiry | Quick task-context actions without blocking |
-| SVC exception | The CPU executes a supervisor call | In this port, first-task startup |
+| Scheduler fails to reach the first task | Allocation results, Idle and timer resources, SVC vector and assertion location | The initial context must exist and the SVC handler must restore it. |
+| One task runs forever | Its priority and whether it ever enters Blocked | A polling loop can starve all lower priorities. |
+| Both workers start but delays never expire | SysTick vector, `xTaskGetTickCount()` and interrupt masking | The initial task can run even if the time base is broken. |
+| Periodic work drifts later | The point at which the delay reference is updated | A relative delay after work includes the job duration in the period. |
+| A timer callback starts late | Timer task priority, long callbacks and timer queue occupancy | One service task processes the callbacks. |
+| A fault occurs on exception return | Task and MSP headroom, saved PC, frame type and FP use | A damaged frame can become visible only when it is restored. |
+| ISR-safe API hits a priority assertion | NVIC priority grouping and encoded syscall threshold | A numerically small IRQ priority can be too urgent to access kernel data. |
+| Terminal messages appear but tasks are missing from the timeline | FreeRTOS trace hooks, recorder start point and lost events | Logging and task instrumentation record different information. |
+| All measured times have the same scale error | Timestamp source, prescaling and actual CPU clock | Conversion from timestamps to seconds needs the correct frequency. |
 
-**Tmr Svc and SVC are separate.** Tmr Svc is a schedulable thread. SVC is a processor exception. Only the thread has a FreeRTOS task priority and its own TCB.
+### Experiments for revision
 
-## 8. Revision checks
+Change one setting per build. Record the task priorities, tick rate, compiler optimization and trace settings alongside each capture.
 
-| Question | Answer |
-|---|---|
-| Can two tasks share the same entry function? | Yes. They have separate stacks and TCBs. Globals and function-local statics remain shared. |
-| Why can task creation succeed but scheduler startup fail? | Idle and the optional timer service still need storage. Check available heap or the static allocation configuration. |
-| Why is a delayed task still using RAM? | Blocking gives up CPU time. The stack, TCB and owned resources remain allocated. |
-| Why can a 1 KiB allocation fail with 2 KiB free? | The largest contiguous free block may be too small after accounting for overhead. |
-| What happens if only the high-priority task calls `taskYIELD()`? | If it is still the only runnable task at its priority or above, it may immediately run again. |
+| Experiment | Prediction | Evidence |
+|---|---|---|
+| Give two CPU-bound tasks equal priority and enable slicing. Then disable slicing. | Regular tick-driven rotation disappears when slicing is disabled, assuming no other switch points. | Compare Task Run events at successive ticks. |
+| Block both workers for different periods. | Idle runs between releases. | Check Idle intervals and the two wake-up times. |
+| Compare a relative delay with a periodic delay after identical work. | The relative loop accumulates the work time in its spacing. | Measure several start-to-start intervals. |
+| Release a higher-priority worker from an allowed peripheral ISR. | With preemption and a requested yield, the worker can start before the next tick. | Compare the peripheral ISR exit, worker start and next SysTick. |
+| Remove repeated terminal messages but keep task tracing enabled. | The same buffer can usually hold a longer interval. | Compare the recorded time span and check for overflows. |
 
-### Further reading
+### Questions for an interview
 
-- [FreeRTOS task scheduling](https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/01-Tasks-and-co-routines/04-Task-scheduling)
-- [FreeRTOS heap management](https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/09-Memory-management/01-Memory-management)
-- [Idle task and idle hook](https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/01-Tasks-and-co-routines/15-Idle-task)
-- [CMSIS-RTOS2 thread attributes and stack sizes](https://arm-software.github.io/CMSIS_5/RTOS2/html/group__CMSIS__RTOS__ThreadMgmt.html)
+- **Can the CPU enter an interrupt and return without switching tasks?** Yes. Events 185–186 show this directly.
+- **Why use PendSV?** It allows a requested context switch to wait until more urgent exceptions finish.
+- **Where is the old task's program counter?** In the hardware exception frame on that task's stack. Its TCB retains the pointer needed to find the saved context.
+- **Why can a 1 ms tick coexist with several task changes inside 1 ms?** Blocking, yielding and ISR wake-ups can all cause scheduling between ticks.
+- **Why might a task be Ready yet late?** A higher-priority task, an interrupt, a suspended scheduler or deferred switching can postpone its first instruction.
+- **How can the cost of a switch be measured?** Instrument clearly defined boundaries around the switch path. Account for measurement overhead and intervening interrupts. A task's entire run time is a different measurement.
 
-**Next** · [How FreeRTOS schedules these tasks, saves the registers and appears in SystemView](Scheduling_and_Tracing/README.md)
+### Sources and further reading
+
+- [FreeRTOS scheduling policies](https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/01-Tasks-and-co-routines/04-Task-scheduling)
+- [FreeRTOS kernel scheduling and tick implementation in tasks.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/tasks.c)
+- [GCC Cortex-M4F exception handlers in port.c](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/portable/GCC/ARM_CM4F/port.c)
+- [Cortex-M4F yield, masking and ready-priority macros](https://github.com/FreeRTOS/FreeRTOS-Kernel/blob/main/portable/GCC/ARM_CM4F/portmacro.h)
+- [ST PM0214 — STM32 Cortex-M4 programming manual](https://www.st.com/resource/en/programming_manual/dm00046982-stm32-cortexm4-mcus-and-mpus-programming-manual-stmicroelectronics.pdf)
+- [SEGGER UM08027 — SystemView, recording modes, target integration and timestamps](https://doc.segger.com/UM08027_SystemView.html)
+
+[← Return to task management](../README.md)
