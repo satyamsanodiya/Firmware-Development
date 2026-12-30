@@ -1,6 +1,6 @@
 # 02 · FreeRTOS task management on STM32F446RE
 
-**Part 1 of 2** · [Scheduling, context switching and SystemView →](Scheduling_and_Tracing/README.md)
+**Part 1 of 2** ·
 
 Two tasks can run the same C function, pause at different instructions and later continue with different local variables. The STM32F446RE has one Cortex-M4 core. What keeps those two executions separate?
 
